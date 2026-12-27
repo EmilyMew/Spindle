@@ -235,3 +235,106 @@ fn one_fill_can_read_weights_and_scales_from_different_shards() {
     }
     assert_eq!(reads, 2);
 }
+
+#[test]
+fn tentative_seeds_protect_late_hits_and_preserve_admission_order() {
+    let mut map = ExpertSlots::new(128, 4, 2).unwrap();
+    assert!(map.prime(&[1, 1]).is_err());
+    assert!(map.prime(&[128]).is_err());
+    assert!(map.prime(&[0, 1, 2, 3, 4]).is_err());
+    map.prime(&[10, 11, 12, 13]).unwrap();
+    assert!(map.prime(&[]).is_err());
+    let mut filled = Vec::new();
+    let row = map
+        .ensure(&[7, 13, 7, 8], Phase::Decode, |batch| {
+            filled.extend_from_slice(batch);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(row, [1, 3, 1, 2]);
+    assert_eq!(filled.iter().map(|f| f.expert).collect::<Vec<_>>(), [7, 8]);
+    // First remove the best remaining tentative row, then the oldest admission.
+    assert_eq!(map.ensure(&[9], Phase::Decode, |_| Ok(())).unwrap(), [0]);
+    assert_eq!(map.ensure(&[1], Phase::Decode, |_| Ok(())).unwrap(), [1]);
+    assert_eq!(
+        map.ensure(&[13, 8], Phase::Decode, |_| unreachable!())
+            .unwrap(),
+        [3, 2]
+    );
+}
+
+#[test]
+fn failed_seeded_fill_does_not_publish_partial_rows() {
+    let mut map = ExpertSlots::new(128, 3, 1).unwrap();
+    map.prime(&[1, 2, 3]).unwrap();
+    let mut n = 0;
+    assert!(map
+        .ensure(&[3, 5, 6], Phase::Decode, |_| {
+            n += 1;
+            if n == 2 {
+                return Err(std::io::Error::other("failed second chunk"));
+            }
+            Ok(())
+        })
+        .is_err());
+    let mut writes = 0;
+    let result = map
+        .ensure(&[5, 6, 3], Phase::Decode, |f| {
+            writes += f.len();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(result, [0, 1, 2]);
+    assert_eq!(writes, 2);
+}
+
+/// Fingerprint the miss mask and eight physical destinations on each visit.
+/// Fixtures from an independent Python owner-array simulation. Each trace
+/// starts with ranked expert IDs 0..seeds and a fresh deterministic sampler.
+#[test]
+fn seeded_slot_replay() {
+    for (capacity, seeds, expected) in [
+        (8, 0, 17744450785584749150u64),
+        (8, 8, 16546973001900548442u64),
+        (12, 0, 16241439261275308986u64),
+        (12, 8, 6023553988072316516u64),
+        (12, 12, 6023553988072316516u64),
+        (16, 0, 7239850096000555473u64),
+        (16, 8, 7833208413062558045u64),
+        (16, 16, 13137736323321712897u64),
+        (32, 0, 3252612058267776883u64),
+        (32, 8, 4612509303869437290u64),
+        (32, 32, 5305140196256025695u64),
+        (48, 0, 13448559204372386531u64),
+        (48, 8, 11094506322538369937u64),
+        (48, 48, 17461325383839629840u64),
+    ] {
+        let mut cache = ExpertSlots::new(128, capacity, 8).unwrap();
+        cache.prime(&(0..seeds).collect::<Vec<_>>()).unwrap();
+        let mut state = 1337u32;
+        let mut result = 0u64;
+        for _ in 0..128 {
+            let mut ids = Vec::new();
+            while ids.len() < 8 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let id = ((state >> 16) % 64) as usize;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            let mut mask = 0usize;
+            let slots = cache
+                .ensure(&ids, Phase::Decode, |fills| {
+                    for f in fills {
+                        mask |= 1 << ids.iter().position(|&id| id == f.expert).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            for value in std::iter::once(mask).chain(slots) {
+                result = result.wrapping_mul(257).wrapping_add(value as u64);
+            }
+        }
+        assert_eq!(result, expected, "capacity {capacity}, seeds {seeds}");
+    }
+}

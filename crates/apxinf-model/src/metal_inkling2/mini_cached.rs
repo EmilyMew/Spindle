@@ -1,0 +1,335 @@
+//! Original Mini Base. One eager text request, one slot bank per physical layer.
+//! File reads create fresh arrays. All updates are functional MLX operations.
+use super::{
+    config::QuantSpec,
+    mini_layout::{self, Layout, MiniInfo, Options, Seed, SHARD},
+    weights::{ExpertProjWeight, LayerExperts},
+    Config,
+};
+use apxinf_core::{Error, Result};
+use apxinf_loader::experts::{ExpertSlots, Phase};
+use apxinf_mlx::{Array, FileRows, MetalFiles, MlxDType, Stream};
+use std::{
+    cell::RefCell, collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, rc::Rc,
+};
+
+pub(super) fn validate(c: &Config) -> Result<()> {
+    let t = &c.text_config;
+    if c.model_type != "inkling2_loop"
+        || c.is_mlx_quantized()
+        || (
+            t.num_hidden_layers,
+            t.hidden_size,
+            t.intermediate_size,
+            t.n_routed_experts,
+            t.num_experts_per_tok,
+            t.n_shared_experts,
+        ) != (24, 2304, 1152, 128, 8, 0)
+        || !matches!(&t.loop_config,Some(l) if (l.core_start,l.core_end,l.num_passes)==(6,18,3) && !l.is_varloop)
+        || (
+            t.vocab_size,
+            t.num_attention_heads,
+            t.num_key_value_heads,
+            t.head_dim,
+            t.n_layers_per_attn_res_block,
+            t.sconv_kernel_size,
+        ) != (201024, 24, 8, 128, 6, 4)
+    {
+        return Err(Error::Contract(
+            "mini-cached requires original looped Inkling-2-Mini Base",
+        ));
+    }
+    Ok(())
+}
+
+pub fn inspect_mini_cached(dir: &Path) -> Result<MiniInfo> {
+    let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
+    validate(&config)?;
+    Ok(Layout::scan(dir, Options::from_env()?)?.info)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStats {
+    pub prefill_bytes: u64,
+    pub decode_bytes: u64,
+    pub seed_bytes: u64,
+    pub decode_slots: u64,
+    pub misses: u64,
+}
+
+struct Bank {
+    map: ExpertSlots,
+    planes: Vec<Array>,
+    owners: Vec<u32>,
+    stats: CacheStats,
+}
+
+pub(super) struct CachedExperts {
+    files: Rc<MetalFiles>,
+    fields: Vec<FileRows>,
+    spec: QuantSpec,
+    global: Option<[Array; 2]>,
+    seed: Seed,
+    cap: usize,
+    row_bytes: u64,
+    state: RefCell<Bank>,
+}
+
+fn empty_map(cap: usize, ids: &[usize]) -> Result<ExpertSlots> {
+    let mut map = ExpertSlots::new(128, cap, 8)?;
+    map.prime(ids)?;
+    Ok(map)
+}
+
+pub(super) fn load(
+    stream: &Stream,
+    dir: &Path,
+    config: &Config,
+) -> Result<(HashMap<String, Array>, Vec<LayerExperts>)> {
+    validate(config)?;
+    let layout = Layout::scan(dir, Options::from_env()?)?;
+    let path = dir.join(SHARD);
+    let tiny = File::open(&path)?;
+    let files = Rc::new(MetalFiles::open(stream, &[path])?);
+    let mut raw = HashMap::new();
+    // Do not load the full shard then discard experts. Metal I/O requires
+    // >256 byte destinations, so read tiny scalars via the same file offsets.
+    for (name, t) in layout.fixed {
+        let dtype = if t.dtype == "BF16" {
+            MlxDType::BF16
+        } else {
+            MlxDType::F32
+        };
+        let offset = layout.base + t.data_offsets[0];
+        let size = t.data_offsets[1] - t.data_offsets[0];
+        let array = if size <= 256 {
+            let mut bytes = vec![0; size];
+            tiny.read_exact_at(&mut bytes, offset as u64)?;
+            Array::from_bytes(stream, &t.shape, dtype, &bytes)?
+        } else {
+            let mut shape = vec![1];
+            shape.extend_from_slice(&t.shape);
+            let f = FileRows {
+                file: 0,
+                offset,
+                shape,
+                dtype,
+            };
+            files.read_rows(&[f], &[0])?.remove(0).reshape(&t.shape)?
+        };
+        raw.insert(name, array);
+    }
+    let mut fixed = super::weights::sanitize_original_weights(stream, config, raw, true)?;
+    let options = layout.info.options;
+    let mut layers = Vec::new();
+    for (i, fields) in layout.planes.into_iter().enumerate() {
+        let spec = if i < 20 {
+            QuantSpec::NVFP4
+        } else {
+            QuantSpec::MXFP8
+        };
+        let global = if i < 20 {
+            let mut take = |p: &str| {
+                fixed
+                    .remove(&format!("model.layers.{i}.mlp.experts.{p}.global_scale"))
+                    .ok_or(Error::Contract("missing Mini global scale"))
+            };
+            Some([take("w13")?, take("w2")?])
+        } else {
+            None
+        };
+        let cap = options.capacity(i);
+        let mut planes = Vec::new();
+        let mut rows = Vec::new();
+        let mut row_bytes = 0;
+        for (j, t) in fields.into_iter().enumerate() {
+            // Interpret the original byte carriers bitwise, with no requantization.
+            let mut shape = t.shape;
+            let dtype = if j % 2 == 0 {
+                shape[2] /= 4;
+                MlxDType::U32
+            } else {
+                MlxDType::U8
+            };
+            row_bytes += ((t.data_offsets[1] - t.data_offsets[0]) / 128) as u64;
+            planes.push(Array::zeros(stream, &[cap, shape[1], shape[2]], dtype)?);
+            rows.push(FileRows {
+                file: 0,
+                offset: layout.base + t.data_offsets[0],
+                shape,
+                dtype,
+            });
+        }
+        stream.eval(&planes)?;
+        let state = RefCell::new(Bank {
+            map: empty_map(cap, &[])?,
+            planes,
+            owners: vec![0; cap],
+            stats: CacheStats::default(),
+        });
+        layers.push(LayerExperts::Cached(Box::new(CachedExperts {
+            files: files.clone(),
+            fields: rows,
+            spec,
+            global,
+            seed: options.seed,
+            cap,
+            row_bytes,
+            state,
+        })));
+    }
+    Ok((fixed, layers))
+}
+
+type ProjectionPair = (ExpertProjWeight, ExpertProjWeight, Array);
+
+impl CachedExperts {
+    pub(super) fn reset(&self) -> Result<()> {
+        let mut bank = self.state.borrow_mut();
+        bank.map = empty_map(self.cap, &[])?;
+        bank.stats = CacheStats::default();
+        Ok(())
+    }
+    pub(super) fn stats(&self) -> CacheStats {
+        self.state.borrow().stats
+    }
+
+    fn project(
+        &self,
+        stream: &Stream,
+        planes: &[Array],
+        owners: &[u32],
+        local: &[u32],
+        shape: &[usize],
+    ) -> Result<ProjectionPair> {
+        let idx = Array::from_u32(stream, &[owners.len()], owners)?;
+        let projection = |i: usize| -> Result<ExpertProjWeight> {
+            let global_scale = self
+                .global
+                .as_ref()
+                .map(|g| g[i].take(&idx, 0))
+                .transpose()?;
+            Ok(ExpertProjWeight {
+                weight: planes[2 * i].clone(),
+                scales: planes[2 * i + 1].clone(),
+                biases: None,
+                global_scale,
+                mode: self.spec.mode,
+                bits: self.spec.bits,
+                group_size: self.spec.group_size,
+            })
+        };
+        Ok((
+            projection(0)?,
+            projection(1)?,
+            Array::from_u32(stream, shape, local)?,
+        ))
+    }
+
+    pub(super) fn gather(
+        &self,
+        stream: &Stream,
+        indices: &Array,
+        prefill: bool,
+        last_pass: bool,
+    ) -> Result<ProjectionPair> {
+        let ids = indices.to_u32_vec()?;
+        if ids.is_empty()
+            || ids.len() % 8 != 0
+            || ids.iter().any(|&x| x >= 128)
+            || ids
+                .chunks_exact(8)
+                .any(|row| row.iter().enumerate().any(|(i, v)| row[..i].contains(v)))
+        {
+            return Err(Error::Contract("invalid Mini top-8 route"));
+        }
+        let mut bank = self.state.borrow_mut();
+        if prefill {
+            let mut rows = ids.clone();
+            rows.sort_unstable();
+            rows.dedup();
+            let mut rank = [0; 128];
+            for (j, &k) in rows.iter().enumerate() {
+                rank[k as usize] = j as u32;
+            }
+            let local: Vec<_> = ids.iter().map(|&k| rank[k as usize]).collect();
+            let packed = self.files.read_rows(&self.fields, &rows)?;
+            bank.stats.prefill_bytes += self.row_bytes * rows.len() as u64;
+            // Compact prefill may touch more experts than the bank can hold.
+            // Seed only the final visit. Both consumers read immutable packed planes.
+            if last_pass && self.seed != Seed::Cold {
+                let order = mini_layout::seeds(&ids, self.cap, self.seed);
+                let src: Vec<_> = order.iter().map(|&k| rank[k]).collect();
+                let src = Array::from_u32(stream, &[src.len()], &src)?;
+                let mut next = Vec::new();
+                for (plane, source) in bank.planes.iter().zip(&packed) {
+                    next.push(put(plane, &source.take(&src, 0)?, 0)?);
+                }
+                stream.eval(&next)?;
+                bank.planes = next;
+                for (j, &id) in order.iter().enumerate() {
+                    bank.owners[j] = id as u32;
+                }
+                bank.map = empty_map(self.cap, &order)?;
+                bank.stats.seed_bytes += self.row_bytes * order.len() as u64;
+            }
+            return self.project(stream, &packed, &rows, &local, indices.shape());
+        }
+        if ids.len() != 8 {
+            return Err(Error::Contract("mini-cached requires single-token decode"));
+        }
+        let request: Vec<_> = ids.iter().map(|&k| k as usize).collect();
+        let Bank {
+            map,
+            planes,
+            owners,
+            stats,
+        } = &mut *bank;
+        let slots = map.ensure(&request, Phase::Decode, |fills| {
+            // One fill at most (top-8). Publish only after all four planes
+            // evaluate. MLX retains earlier immutable versions until last use.
+            let mut sorted = fills.to_vec();
+            sorted.sort_by_key(|f| f.slot);
+            let rows: Vec<_> = sorted.iter().map(|f| f.expert as u32).collect();
+            let install = || -> Result<Vec<Array>> {
+                let data = self.files.read_rows(&self.fields, &rows)?;
+                let mut next = planes.clone();
+                let mut begin = 0;
+                while begin < sorted.len() {
+                    let mut end = begin + 1;
+                    while end < sorted.len() && sorted[end].slot == sorted[end - 1].slot + 1 {
+                        end += 1;
+                    }
+                    for (p, source) in next.iter_mut().zip(&data) {
+                        *p = put(p, &source.slice_axis(0, begin, end)?, sorted[begin].slot)?;
+                    }
+                    begin = end;
+                }
+                stream.eval(&next)?;
+                Ok(next)
+            };
+            *planes = install().map_err(|e| std::io::Error::other(e.to_string()))?;
+            for f in fills {
+                owners[f.slot] = f.expert as u32;
+            }
+            stats.misses += rows.len() as u64;
+            stats.decode_bytes += self.row_bytes * rows.len() as u64;
+            Ok(())
+        })?;
+        if slots.iter().zip(&ids).any(|(&s, &id)| owners[s] != id) {
+            return Err(Error::Contract("Mini slot owner mismatch"));
+        }
+        stats.decode_slots += slots.len() as u64;
+        let local: Vec<_> = slots.into_iter().map(|s| s as u32).collect();
+        self.project(stream, planes, owners, &local, indices.shape())
+    }
+}
+
+fn put(plane: &Array, src: &Array, slot: usize) -> Result<Array> {
+    let shape = plane.shape();
+    plane.slice_update_static(
+        src,
+        &[slot, 0, 0],
+        &[slot + src.shape()[0], shape[1], shape[2]],
+    )
+}

@@ -2,53 +2,16 @@
 
 use super::{StreamingInfo, EXPERTS};
 use crate::metal_inkling2::config::{Config, QuantSpec};
+use crate::metal_inkling2::header::Header;
 use apxinf_core::{Error, Result};
 use apxinf_mlx::{FileRows, MlxDType, QuantMode};
-use serde::{
-    de::{MapAccess, Visitor},
-    Deserialize, Deserializer,
-};
+use serde::Deserializer;
 use std::{
     collections::HashMap,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
-
-#[derive(Deserialize)]
-struct TensorInfo {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
-}
-
-// A normal map deserializer silently replaces duplicate tensor names.
-struct Header;
-impl<'de> Visitor<'de> for Header {
-    type Value = HashMap<String, TensorInfo>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a SafeTensors header")
-    }
-
-    fn visit_map<M: MapAccess<'de>>(
-        self,
-        mut map: M,
-    ) -> std::result::Result<Self::Value, M::Error> {
-        let mut tensors = HashMap::new();
-        while let Some(name) = map.next_key::<String>()? {
-            if name == "__metadata__" {
-                map.next_value::<serde::de::IgnoredAny>()?;
-            } else if tensors
-                .insert(name.clone(), map.next_value::<TensorInfo>()?)
-                .is_some()
-            {
-                return Err(serde::de::Error::custom(format!("duplicate tensor {name}")));
-            }
-        }
-        Ok(tensors)
-    }
-}
 
 fn read_header(path: &Path, file: usize, tensors: &mut HashMap<String, FileRows>) -> Result<()> {
     let mut input = File::open(path)?;

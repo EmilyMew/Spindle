@@ -334,6 +334,8 @@ pub struct BenchmarkRun {
 
 /// Native Metal/MLX Inkling-2-Mini model implementing `LlmTrait`.
 pub struct MetalInkling2 {
+    #[cfg(test)]
+    parity_routes: RefCell<Option<Vec<u32>>>,
     config: Config,
     variant: Variant,
     backend: MlxBackend,
@@ -1269,7 +1271,7 @@ impl MetalInkling2 {
         }
         let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let variant = Variant::resolve(&config, variant_opt)?;
-        let streamed = variant == Variant::Oq4eStream;
+        let streamed = matches!(variant, Variant::Oq4eStream | Variant::MiniCached);
         let stream = backend.stream().clone();
         let parse_qbits = |var: &str| -> Option<i32> {
             let raw = std::env::var(var).ok()?;
@@ -1285,7 +1287,9 @@ impl MetalInkling2 {
             .map(|v| v.eq_ignore_ascii_case("q8") || v == "8")
             .unwrap_or(false);
         variant.validate_quantization(dense_quant, head_quant, quant_global_q8)?;
-        let mut weights = if streamed {
+        let mut weights = if variant == Variant::MiniCached {
+            Inkling2Weights::load_cached(&stream, dir, &config)?
+        } else if streamed {
             Inkling2Weights::load_streamed(&stream, dir, &config)?
         } else {
             Inkling2Weights::load(&stream, dir, &config)?
@@ -1405,6 +1409,8 @@ impl MetalInkling2 {
             .map_or(max_draft_depth, |n| n.min(max_draft_depth));
 
         let mut model = Self {
+            #[cfg(test)]
+            parity_routes: RefCell::new(None),
             config,
             variant,
             backend,
@@ -1462,7 +1468,26 @@ impl MetalInkling2 {
     }
 
     fn is_streamed(&self) -> bool {
-        self.variant == Variant::Oq4eStream
+        matches!(self.variant, Variant::Oq4eStream | Variant::MiniCached)
+    }
+
+    /// Logical expert bytes and decode slot accesses in this request.
+    pub fn mini_cache_stats(&self) -> Option<super::CacheStats> {
+        if self.variant != Variant::MiniCached {
+            return None;
+        }
+        let mut total = super::CacheStats::default();
+        for layer in &self.weights.layers {
+            if let LayerExperts::Cached(c) = &layer.experts {
+                let s = c.stats();
+                total.prefill_bytes += s.prefill_bytes;
+                total.seed_bytes += s.seed_bytes;
+                total.decode_bytes += s.decode_bytes;
+                total.decode_slots += s.decode_slots;
+                total.misses += s.misses;
+            }
+        }
+        Some(total)
     }
 
     pub fn config(&self) -> &Config {
@@ -1851,6 +1876,8 @@ impl MetalInkling2 {
     #[allow(clippy::too_many_arguments)]
     fn run_layer_eager(
         &self,
+        prefill: bool,
+        loop_pass: usize,
         layer: &LayerWeights,
         h: &Array,
         blocks: &mut Vec<Array>,
@@ -2354,11 +2381,20 @@ impl MetalInkling2 {
             layer.top_k,
             layer.route_scale,
         )?;
+        #[cfg(test)]
+        if let Some(trace) = self.parity_routes.borrow_mut().as_mut() {
+            trace.extend(inds.to_u32_vec()?);
+        }
         // Local indices address both compact matrices and their matching
         // global scales. Routing probabilities stay in token order.
         let active;
         let (w13, w2, inds) = match &layer.experts {
             LayerExperts::Resident { w13, w2 } => (w13, w2, inds),
+            LayerExperts::Cached(experts) => {
+                let last = !(6..18).contains(&layer.layer_idx) || loop_pass == 2;
+                active = experts.gather(stream, &inds, prefill, last)?;
+                (&active.0, &active.1, active.2)
+            }
             LayerExperts::Streamed(experts) => {
                 active = experts.gather(stream, &inds)?;
                 (&active.0, &active.1, active.2)
@@ -2379,7 +2415,13 @@ impl MetalInkling2 {
             (flat.reshape(&[b * length, 1, 1, hidden])?, inds.clone(), None)
         };
 
-        let y13 = w13.gather_qmm(&xe, None, &idx, do_sort)?;
+        let hint = do_sort
+            && (self.variant != Variant::MiniCached
+                || !prefill
+                || super::mini_layout::compact_hint(
+                    layer.layer_idx, inds.numel(), w13.weight.shape()[0],
+                ));
+        let y13 = w13.gather_qmm(&xe, None, &idx, hint)?;
         let act = if pf && do_sort {
             let nv13 = w13.mode == QuantMode::Nvfp4;
             self.kernels.moe.prefill_moe_swiglu_v4(
@@ -2418,7 +2460,7 @@ impl MetalInkling2 {
             softcapped_swiglu_eager(&g, &u, &self.consts.gcap, &self.consts.ucap)?
         };
 
-        let z = w2.gather_qmm(&act, None, &idx, do_sort)?;
+        let z = w2.gather_qmm(&act, None, &idx, hint)?;
         let m_flat = if pf && do_sort {
             let s2_opt = w2.post_scale(&inds, &self.consts.nvfp4_inv)?;
             self.kernels
@@ -2499,8 +2541,23 @@ impl MetalInkling2 {
             .embed(tokens)?
             .fast_rms_norm(&self.weights.embed_norm, self.config.text_config.rms_norm_eps)?;
         let length = h.shape()[1];
+        let prefill = self.cache.offset() == 0;
+        if self.variant == Variant::MiniCached {
+            if !prefill && length != 1 {
+                return Err(Error::Contract("mini-cached expects one prefill followed by single-token decode"));
+            }
+            if prefill {
+                for layer in &self.weights.layers {
+                    if let LayerExperts::Cached(c) = &layer.experts {
+                        c.reset()?;
+                    }
+                }
+            }
+        }
         // Compiled resident blocks cannot capture host routing or file I/O.
         let compiled = !self.is_streamed() && self.cache.visits[0].kv.is_allocated();
+        #[cfg(test)]
+        let compiled = compiled && self.parity_routes.borrow().is_none();
         let use_compiled_decode = compiled && !exact_verify && length == 1;
         let use_exact_verify = compiled && exact_verify && length > 1 && length <= VERIFY_MAX_ROWS;
         let split = if use_exact_verify || use_compiled_decode {
@@ -2585,7 +2642,9 @@ impl MetalInkling2 {
                     0,
                 )
             } else {
-                self.run_layer_eager(&layer, &h, &mut blocks, &mut visit_cache, bank_ref, layer_tau)
+                self.run_layer_eager(
+                    prefill, loop_pass, &layer, &h, &mut blocks, &mut visit_cache, bank_ref, layer_tau,
+                )
             };
             self.cache.visits[visit] = visit_cache;
             h = res?;
@@ -4448,6 +4507,14 @@ impl LlmTrait for MetalInkling2 {
         if token_ids.is_empty() {
             return Err(Error::Contract("forward requires at least one token"));
         }
+        if self.variant == Variant::MiniCached {
+            if start_pos == 0 && token_ids.len() > PREFILL_STEP {
+                return Err(Error::Contract("mini-cached needs one prompt chunk"));
+            }
+            if start_pos != 0 && (start_pos as usize != self.cache.offset() || token_ids.len() != 1) {
+                return Err(Error::Contract("mini-cached needs sequential single-token decode"));
+            }
+        }
         if start_pos == 0 && self.cache.offset() > 0 {
             self.reset();
         }
@@ -4476,6 +4543,24 @@ impl LlmTrait for MetalInkling2 {
         }
         let n_prompt = token_ids.len();
         let stream = self.stream().clone();
+
+        if self.variant == Variant::MiniCached {
+            // Seed from the whole prompt, including its final token. Prefix
+            // replay, chunked prompts and speculative decode are not supported.
+            if n_prompt > PREFILL_STEP {
+                return Err(Error::Contract("mini-cached needs one prompt chunk"));
+            }
+            self.invalidate_cache();
+            let reserve = self.planned_tokens.unwrap_or(n_prompt + 256).max(n_prompt + 1);
+            self.cache.reserve_capacity(&stream, reserve, MlxDType::BF16)?;
+            let ids = Array::from_u32(&stream, &[1, n_prompt], token_ids)?;
+            let (hidden, _) = self.forward_backbone(&ids, &[], false)?;
+            let last = hidden.slice_axis(1, n_prompt - 1, n_prompt)?;
+            let logits = self.logits_from_hidden(&last, false)?
+                .reshape(&[1, self.config.text_config.vocab_size])?;
+            self.last_prefill_logits = Some(logits.clone());
+            return self.backend.from_array(logits);
+        }
 
         // Prefix-cache: snap to the highest exact (KV + short-conv) checkpoint
         // matching `token_ids` so all 48x4 recurrent conv states are restored cleanly.
@@ -5225,3 +5310,7 @@ impl MetalInkling2 {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[path = "cached_parity.rs"]
+mod cached_parity;

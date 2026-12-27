@@ -354,6 +354,7 @@ pub enum AttnLayoutWeights {
 pub(super) enum LayerExperts {
     Resident { w13: ExpertProjWeight, w2: ExpertProjWeight },
     Streamed(Box<StreamedExperts>),
+    Cached(Box<super::mini_cached::CachedExperts>),
 }
 
 /// Complete weights and prepared copies for one physical Inkling-2 layer.
@@ -403,7 +404,7 @@ impl LayerWeights {
     pub(super) fn resident_experts(&self) -> Result<(&ExpertProjWeight, &ExpertProjWeight)> {
         match &self.experts {
             LayerExperts::Resident { w13, w2 } => Ok((w13, w2)),
-            LayerExperts::Streamed(_) => Err(Error::Contract(
+            LayerExperts::Streamed(_) | LayerExperts::Cached(_) => Err(Error::Contract(
                 "compiled Inkling-2 execution requires resident experts",
             )),
         }
@@ -521,10 +522,11 @@ fn take_expert_proj(
 }
 
 /// Sanitize original `model.llm.*` layout to runtime `model.*` layout (exact port of `vendor/loader.py`).
-fn sanitize_original_weights(
+pub(super) fn sanitize_original_weights(
     stream: &Stream,
     config: &Config,
     raw: HashMap<String, Array>,
+    cached: bool,
 ) -> Result<HashMap<String, Array>> {
     let text = &config.text_config;
     let hidden = text.hidden_size;
@@ -656,11 +658,13 @@ fn sanitize_original_weights(
         );
 
         for which in ["w13", "w2"] {
-            let w = pop(&mut d, &format!("mlp.experts.{which}_weight"))?;
-            let s = pop(&mut d, &format!("mlp.experts.{which}_weight_scale"))?;
             let base = format!("{pre}mlp.experts.{which}");
-            out.insert(format!("{base}.weight"), w.view(MlxDType::U32)?);
-            out.insert(format!("{base}.scales"), s);
+            if !cached {
+                let w = pop(&mut d, &format!("mlp.experts.{which}_weight"))?;
+                let s = pop(&mut d, &format!("mlp.experts.{which}_weight_scale"))?;
+                out.insert(format!("{base}.weight"), w.view(MlxDType::U32)?);
+                out.insert(format!("{base}.scales"), s);
+            }
             if let Some(amax) = d.remove(&format!("mlp.experts.{which}_weight_amax")) {
                 let denom = pop(&mut d, &format!("mlp.experts.{which}_weight_outer_scale_denominator"))?;
                 let scale = amax
@@ -933,7 +937,7 @@ impl Inkling2Weights {
 
         let is_orig = raw.keys().any(|k| k.starts_with(ORIG_PREFIX));
         let weights = if is_orig {
-            sanitize_original_weights(stream, config, raw)?
+            sanitize_original_weights(stream, config, raw, false)?
         } else {
             raw
         };
@@ -943,14 +947,23 @@ impl Inkling2Weights {
 
     pub(super) fn load_streamed(stream: &Stream, dir: &Path, config: &Config) -> Result<Self> {
         let (weights, experts) = expert_store::load(stream, dir, config)?;
-        Self::prepare(stream, config, weights, Some(experts.into_iter()))
+        let layers = experts
+            .into_iter()
+            .map(|e| LayerExperts::Streamed(Box::new(e)))
+            .collect::<Vec<_>>();
+        Self::prepare(stream, config, weights, Some(layers.into_iter()))
+    }
+
+    pub(super) fn load_cached(stream: &Stream, dir: &Path, config: &Config) -> Result<Self> {
+        let (weights, layers) = super::mini_cached::load(stream, dir, config)?;
+        Self::prepare(stream, config, weights, Some(layers.into_iter()))
     }
 
     fn prepare(
         stream: &Stream,
         config: &Config,
         mut weights: HashMap<String, Array>,
-        mut streamed: Option<std::vec::IntoIter<StreamedExperts>>,
+        mut streamed: Option<std::vec::IntoIter<LayerExperts>>,
     ) -> Result<Self> {
         let text = &config.text_config;
         let embed = take_linear(&mut weights, "model.embed", config)?;
@@ -1161,8 +1174,7 @@ impl Inkling2Weights {
             };
 
             let experts = if let Some(layers) = &mut streamed {
-                let layer = layers.next().ok_or(Error::Contract("missing streamed layer"))?;
-                LayerExperts::Streamed(Box::new(layer))
+                layers.next().ok_or(Error::Contract("missing streamed layer"))?
             } else {
                 let projection = |weights: &mut _, name: &str| {
                     take_expert_proj(weights, &format!("{pre}mlp.experts.{name}"), config, idx, name)
@@ -1251,7 +1263,9 @@ impl Inkling2Weights {
         stream.eval(&prepared_arrays)?;
 
         let softcap = text.final_logit_softcapping.unwrap_or(0.0);
-        let verify_screen = if let Some(w_bf16) = lm_head.dense_weight() {
+        let verify_screen = if layers.first().is_some_and(|l| matches!(&l.experts, LayerExperts::Cached(_))) {
+            None
+        } else if let Some(w_bf16) = lm_head.dense_weight() {
             if w_bf16.dtype() == MlxDType::BF16 && w_bf16.shape()[1] % 256 == 0 {
                 Some(build_verify_head_screen(
                     stream,

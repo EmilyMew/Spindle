@@ -36,7 +36,7 @@ default = []
 openblas = ["apxinf-cpu/openblas"]
 # Full NVIDIA CUDA inference on the apxinf-cuda-new runtime.
 cuda = ["dep:apxinf-cuda-new", "dep:apxinf-tokenizer"]
-mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "dep:sha2", "dep:apxinf-tokenizer"]
+mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "apxinf-loader/expert-cache", "dep:sha2", "dep:apxinf-tokenizer"]
 # Core ML (Apple Neural Engine) stages in Metal families; implies `mlx`.
 coreml = ["mlx", "dep:apxinf-coreml", "apxinf-coreml/native"]
 # `mlx-signpost` adds os_signpost trace ranges for Instruments.
@@ -125,6 +125,10 @@ required-features = ["cuda"]
 
 [[example]]
 name = "clef_decision_index"
+required-features = ["mlx"]
+
+[[example]]
+name = "inkling2_cached"
 required-features = ["mlx"]
 
 [[example]]

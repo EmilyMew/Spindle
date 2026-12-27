@@ -1,0 +1,73 @@
+//! Device-only diagnostic. Serial loads, eager execution, no benchmark timings.
+use super::*;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug)]
+struct Frame {
+    routes: Vec<u32>,
+    logits: [u8; 32],
+    token: u32,
+}
+
+fn capture(dir: &Path, variant: &str) -> Result<Vec<Frame>> {
+    let backend = MlxBackend::new(0)?;
+    let mut model = MetalInkling2::load(dir, Device::Metal(0), backend.clone(), Some(variant))?;
+    *model.parity_routes.borrow_mut() = Some(Vec::new());
+    let mut frames = Vec::new();
+    // Reuse the instance to exercise request reset. No external prompt corpus.
+    for n in [32usize, 64] {
+        // The resident reset() intentionally preserves prefixes.
+        model.invalidate_cache();
+        let prompt: Vec<_> = (1..=n as u32).collect();
+        let mut token = 0;
+        for step in 0..=24 {
+            let input = if step == 0 {
+                &prompt[..]
+            } else {
+                std::slice::from_ref(&token)
+            };
+            let pos = if step == 0 { 0 } else { n + step - 1 };
+            let output = model.forward(input, pos as u32)?;
+            let logits = backend.array(&output)?;
+            let last = logits.slice_axis(0, input.len() - 1, input.len())?;
+            let next = last.argmax(1)?.to_u32_scalar()?;
+            let routes = std::mem::take(model.parity_routes.borrow_mut().as_mut().unwrap());
+            assert_eq!(routes.len(), 48 * 8 * input.len());
+            frames.push(Frame {
+                routes,
+                logits: Sha256::digest(logits.to_bytes()?).into(),
+                token: next,
+            });
+            token = next;
+        }
+        if let Some(stats) = model.mini_cache_stats() {
+            assert_eq!(stats.decode_slots, 24 * 48 * 8);
+            assert!(stats.misses <= stats.decode_slots && stats.prefill_bytes > 0);
+            let seeded =
+                super::super::MiniOptions::from_env()?.seed != super::super::MiniSeed::Cold;
+            assert_eq!(stats.seed_bytes > 0, seeded);
+        }
+    }
+    Ok(frames)
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
+fn mini_cached_matches_eager() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("INKLING2_BASE_DIR").unwrap());
+    let resident = capture(&dir, "nvfp4-mixed")?;
+    apxinf_mlx::clear_cache()?;
+    let cached = capture(&dir, "mini-cached")?;
+    assert_eq!(resident.len(), cached.len());
+    for (i, (a, b)) in resident.iter().zip(cached).enumerate() {
+        if let Some(j) = a.routes.iter().zip(&b.routes).position(|(x, y)| x != y) {
+            panic!(
+                "route divergence at frame {i}, index {j}: {} vs {}",
+                a.routes[j], b.routes[j]
+            );
+        }
+        assert_eq!(a.logits, b.logits, "logit bytes at frame {i}");
+        assert_eq!(a.token, b.token, "greedy token at frame {i}");
+    }
+    Ok(())
+}

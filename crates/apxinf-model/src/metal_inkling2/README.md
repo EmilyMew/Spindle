@@ -1,5 +1,83 @@
 # Inkling-2 on Apple Metal
 
+## Mini Base with cached experts
+
+**Experimental, pending Apple Silicon validation.** Select `mini-cached` explicitly.
+The default Mini path remains resident. This variant targets the original
+`thinkingmachines/Inkling-2-Mini-Base` single shard
+`model-00001-of-00001.safetensors` on Metal device 0. Keep the file immutable
+while open. Header inspection checks geometry, packed projections, global scales,
+fixed tensor schema and contiguous byte coverage. It does not verify payloads.
+
+Use one text request, one complete prefill (up to 2,048 tokens) and sequential
+one-token decode. The example accepts up to 128 input tokens and emits up to
+25 greedy tokens. Leave dense, head and KV quantization overrides unset.
+Prefix reuse, batching, compiled blocks, vision and speculative decode are
+outside this path. Use the example below for measurements.
+
+### Model and cache
+
+* The 24 physical layers own 24 independent banks. The 48 visits keep separate
+  KV and convolution state. Middle layers 6 through 17 reuse the same expert
+  bank across all three passes. There are 20 NVFP4 and four MXFP8 layers.
+* `APXINF_INKLING2_SLOTS=48,16,16` sets per-layer capacities for the loop,
+  remaining NVFP4 layers and MXFP8 tail respectively. Each accepts 8 through
+  128 slots. The default reserves 3,678,732,288 logical bytes for expert planes.
+  The fixed text tensors occupy 3,218,914,464 file bytes. Their sum is about
+  6.42 GiB. The loader skips 636,512,256 file bytes of vision tensors.
+* Prefill reads distinct rows per visit into compact arrays. The route sort
+  and inverse stay paired. A separate GatherQMM hint guards the middle-layer
+  dispatch threshold when compaction changes the rows per expert.
+* `APXINF_INKLING2_SEED=cold` starts decode empty by default. `freq8` and
+  `freq_cap` copy up to eight or capacity rows from the final prefill visit
+  of each layer. Rank by frequency, most recent token and lower ID. A seed
+  earns usage history only when requested. On misses, discard low-ranked
+  unused seeds before evicting confirmed residents. Protect the whole top-8.
+* Each decode visit reads only missing rows, then materializes updates for
+  all four planes before publishing owners. The implementation uses functional
+  MLX slice updates. Temporary copies, compact prefill buffers, prepared
+  tensors, KV, activations and allocator caches can raise the actual peak.
+  Seed bytes measure logical copies from prefill, separate from requested file
+  bytes. Neither counter measures physical disk traffic. Allocator peak covers
+  load and generation. Request timing excludes load and includes seeding.
+
+### Build and check
+
+Run the portable policy and layout tests without an MLX SDK.
+
+```sh
+cargo test --locked -p apxinf-loader --features expert-cache --test experts
+cargo test --locked -p apxinf-model --test inkling2_layout
+```
+
+For device checks use the pinned MLX 0.32.4 C++ SDK and original checkpoint.
+Inspection only needs the config and shard. Generation also needs tokenizer.json.
+
+```sh
+export MLX_ROOT=/path/to/mlx-0.32.4
+export DYLD_LIBRARY_PATH="$MLX_ROOT/lib"
+export INKLING2_BASE_DIR=/path/to/Inkling-2-Mini-Base
+export CARGO_TARGET_DIR=devlocal/mini-cached/cargo
+export APXINF_INKLING2_SLOTS=48,16,16
+cargo test --locked -p apxinf-model --test inkling2_layout -- --include-ignored
+cargo build --locked --release -p apxinf-model --features mlx --example inkling2_cached
+example="$CARGO_TARGET_DIR/release/examples/inkling2_cached"
+"$example" --inspect "$INKLING2_BASE_DIR"
+for policy in cold freq8 freq_cap
+do
+  APXINF_INKLING2_SEED="$policy" cargo test --locked --release -p apxinf-model \
+    --features mlx --lib mini_cached_matches_eager -- --ignored --test-threads=1 || exit 1
+  APXINF_INKLING2_SEED="$policy" "$example" --run "$INKLING2_BASE_DIR" "The first step is" || exit 1
+done
+```
+
+The ignored device test loads resident and cached models sequentially. Allow
+memory for the full resident reference. Both run eager with the same synthetic
+32- and 64-token inputs and 24 decode steps each. It checks original route IDs,
+logit bytes and greedy IDs on all 50 frames. Diagnostic route downloads affect
+timing. Use separate example runs for TTFT, first decode interval, decode time
+and end-to-end time with identical inputs and output lengths.
+
 ## Inkling-2-Small with disk streaming
 
 **Experimental, pending device validation.** `oq4e-stream` is an explicit

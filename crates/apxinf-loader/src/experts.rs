@@ -52,6 +52,8 @@ pub struct ExpertSlots {
     usage: Vec<Usage>,
     // Oldest first, to break ties in the decayed scores.
     resident: Vec<usize>,
+    // Ranked high to low. Pending rows own slots but have no usage history.
+    pending: Vec<usize>,
     free: Vec<usize>,
     step: u64,
     batch_limit: usize,
@@ -69,10 +71,33 @@ impl ExpertSlots {
         Ok(Self {
             usage: (0..experts).map(|_| Usage::default()).collect(),
             resident: Vec::with_capacity(capacity),
+            pending: Vec::new(),
             free: (0..capacity).collect(),
             step: 0,
             batch_limit,
         })
+    }
+
+    /// Publish a completed prefill copy into slots 0..ranked.len(), in rank order.
+    /// Only valid on a fresh cache. Call after every plane has been materialized.
+    /// An empty list selects ascending free-slot order without seeding.
+    pub fn prime(&mut self, ranked: &[usize]) -> Result<()> {
+        if self.step != 0
+            || !self.pending.is_empty()
+            || ranked.len() > self.free.len()
+            || ranked
+                .iter()
+                .enumerate()
+                .any(|(i, &id)| id >= self.usage.len() || ranked[..i].contains(&id))
+        {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid expert seeds"));
+        }
+        self.free = (ranked.len()..self.free.len()).rev().collect();
+        self.pending.extend_from_slice(ranked);
+        for (slot, &id) in ranked.iter().enumerate() {
+            self.usage[id].slot = Some(slot);
+        }
+        Ok(())
     }
 
     /// Return one slot per input ID, preserving order and repeats. Slots are
@@ -86,7 +111,7 @@ impl ExpertSlots {
         phase: Phase,
         mut fill: impl FnMut(&[Fill]) -> Result<()>,
     ) -> Result<Vec<usize>> {
-        let capacity = self.free.len() + self.resident.len();
+        let capacity = self.free.len() + self.resident.len() + self.pending.len();
         let mut needed = Vec::with_capacity(ids.len().min(capacity));
         for &id in ids {
             if id >= self.usage.len() {
@@ -117,22 +142,33 @@ impl ExpertSlots {
         };
         let mut hits = Vec::new();
         let mut misses = Vec::new();
+        let mut admit = Vec::new();
         for id in needed {
             let usage = &mut self.usage[id];
             let (recent, sustained) = usage.decayed(self.step);
             usage.recent = recent + weight;
             usage.sustained = sustained + weight;
             usage.last = self.step;
-            if usage.slot.is_some() {
-                hits.push(id);
-            } else {
+            if usage.slot.is_none() {
+                admit.push(id);
                 misses.push(id);
+            } else if let Some(pos) = self.pending.iter().position(|&k| k == id) {
+                self.pending.remove(pos);
+                admit.push(id);
+            } else {
+                hits.push(id);
             }
         }
 
         // Remove hits from the victim pool before selecting even the first
         // victim. A hit at the end of the route must survive earlier misses.
         self.resident.retain(|&id| self.usage[id].last != self.step);
+        // Preserve every demanded row. Reclaim the lowest unused seeds
+        // before considering even the coldest confirmed resident.
+        while misses.len() > self.free.len() {
+            let Some(id) = self.pending.pop() else { break };
+            self.free.push(self.usage[id].slot.take().unwrap());
+        }
         let evict = misses.len().saturating_sub(self.free.len());
         if evict > 0 {
             let mut candidates: Vec<_> = self
@@ -157,13 +193,22 @@ impl ExpertSlots {
             .map(|(expert, &slot)| Fill { expert, slot })
             .collect();
         for chunk in writes.chunks(self.batch_limit) {
-            fill(chunk)?;
+            if let Err(err) = fill(chunk) {
+                // Redeemed seeds are still valid even if an unrelated fill failed.
+                self.resident.extend(
+                    admit
+                        .iter()
+                        .copied()
+                        .filter(|&k| self.usage[k].slot.is_some()),
+                );
+                return Err(err);
+            }
         }
         self.free.truncate(self.free.len() - writes.len());
         for Fill { expert, slot } in writes {
             self.usage[expert].slot = Some(slot);
-            self.resident.push(expert);
         }
+        self.resident.extend(admit);
         Ok(ids.iter().map(|&id| self.usage[id].slot.unwrap()).collect())
     }
 }

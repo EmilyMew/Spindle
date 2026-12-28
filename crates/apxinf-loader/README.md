@@ -60,3 +60,21 @@ completed use intervals g and current age a, sum p+1−(g−a) where
 8 times the prefill inclusion frequency times 2^(−t/(8p)).
 The first use closes no gap. Keep history across evictions, discard it with
 the bank on request reset. Use `prime` separately for preloaded rows.
+
+### CPU replay and optional reuse queries
+
+`ensure_report` uses the same fill callback as `ensure`. For CPU-only
+diagnostics, `replay` consumes a fresh primed map and a slice of per-visit
+ID vectors. Run each physical layer separately, in visit order. It returns
+slot IDs, logical fills and counters without touching weights. Multiply
+misses by that layer's packed row size to compute requested bytes.
+
+`with_reuse` installs an optional per-bank predictor. During decode, ask
+eligible residents in ascending eviction order whether they are likely to
+return in the next d visits of this layer. For n victims, stop at n negative
+answers, candidate exhaustion or n + extra queries, whichever comes first.
+`None` removes the last bound. Prefer negative answers for eviction, then
+unasked candidates, then positive answers, preserving rank within each
+group. Do not ask when n is zero. No predictor is installed in the Mini
+backend. Only synthetic test code knows future routes. Neither offline
+success nor a small query count demonstrates online speed or accuracy.

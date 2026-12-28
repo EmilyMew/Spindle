@@ -475,3 +475,43 @@ fn cpu_replay_accounts_for_seeds_and_uses_no_backing_store() {
         assert_eq!(f.fills.len(), f.stats.misses);
     }
 }
+
+// Future information is supplied only by this test fixture.
+#[test]
+fn offline_predictions_are_bounded_and_do_not_override_top_k() {
+    use apxinf_loader::experts::ReusePredictor;
+    use std::num::NonZeroUsize;
+    struct Future(Vec<Vec<usize>>);
+    impl ReusePredictor for Future {
+        fn will_reuse(&mut self, t: u64, expert: usize, horizon: NonZeroUsize) -> bool {
+            self.0
+                .iter()
+                .skip(t as usize)
+                .take(horizon.get())
+                .any(|ids| ids.contains(&expert))
+        }
+    }
+    // At t=2 the lower-priority candidates are 0,1,2,3,4. Protect 5.
+    // Their answers are yes,no,yes,no,no. With two queries, drop 1 and
+    // unasked 2. With four queries, stop on the second no and keep 2.
+    let routes = vec![vec![0, 1, 2, 3, 4, 5], vec![6, 7, 5], vec![0, 2]];
+    let run = |extra| {
+        let mut map = ExpertSlots::with_gh(6, 8, 3, &[0; 8], 3).unwrap();
+        map.prime(&[]).unwrap();
+        map.with_reuse(NonZeroUsize::new(7).unwrap(), extra, Future(routes.clone()))
+            .replay(&routes)
+            .unwrap()
+    };
+    let limited = run(Some(0));
+    let full = run(None);
+    assert_eq!(full, run(Some(usize::MAX)));
+    assert_eq!(full[0].stats.queries, 0);
+    assert_eq!(full[1].stats.candidates, 5);
+    assert_eq!(full[1].stats.queries, 4);
+    assert_eq!(full[1].stats.predicted_reuse, 2);
+    assert_eq!(full[1].slots, [1, 3, 5]);
+    assert_eq!(limited[1].stats.queries, 2);
+    assert_eq!(limited[1].slots, [1, 2, 5]);
+    assert_eq!(limited[2].stats.misses, 1);
+    assert_eq!(full[2].stats.misses, 0);
+}

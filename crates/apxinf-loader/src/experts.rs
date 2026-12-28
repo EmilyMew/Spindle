@@ -4,7 +4,9 @@
 //! maps already selected expert IDs to slots and loads their bytes on misses.
 
 mod policy;
+mod reuse;
 pub use policy::{Candidate, Decayed, EvictionPolicy};
+pub use reuse::ReusePredictor;
 
 use crate::MappedFile;
 use rayon::prelude::*;
@@ -63,6 +65,10 @@ pub struct VisitStats {
     pub discarded_seeds: usize,
     pub misses: usize,
     pub evictions: usize,
+    /// Eligible residents on visits requiring eviction.
+    pub candidates: usize,
+    pub queries: usize,
+    pub predicted_reuse: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +82,7 @@ pub struct ReplayFrame {
 /// Recreate it if the backing weights or slot buffers change.
 pub struct ExpertSlots {
     policy: Box<dyn EvictionPolicy>,
+    query: Option<reuse::Query>,
     usage: Vec<Usage>,
     // Oldest first, to break ties in the decayed scores.
     resident: Vec<usize>,
@@ -106,6 +113,7 @@ impl ExpertSlots {
         }
         Ok(Self {
             policy: Box::new(policy),
+            query: None,
             usage: (0..experts).map(|_| Usage::default()).collect(),
             resident: Vec::with_capacity(capacity),
             pending: Vec::new(),
@@ -140,6 +148,23 @@ impl ExpertSlots {
             batch_limit,
             policy::Gh::new(period.into(), counts, positions),
         )
+    }
+
+    /// Enable decode-only queries. For n evictions, ask at most n + extra
+    /// candidates. None removes this limit, but retains early stopping.
+    /// No policy installs a predictor by default.
+    pub fn with_reuse(
+        mut self,
+        horizon: std::num::NonZeroUsize,
+        extra: Option<usize>,
+        predictor: impl ReusePredictor + 'static,
+    ) -> Self {
+        self.query = Some(reuse::Query {
+            horizon,
+            extra,
+            predictor: Box::new(predictor),
+        });
+        self
     }
 
     /// Publish a completed prefill copy into slots 0..ranked.len(), in rank order.
@@ -274,6 +299,9 @@ impl ExpertSlots {
             self.free.push(self.usage[id].slot.take().unwrap());
         }
         let evict = misses.len().saturating_sub(self.free.len());
+        let mut queries = 0;
+        let mut predicted_reuse = 0;
+        let mut eligible = 0;
         if evict > 0 {
             let mut candidates: Vec<_> = self
                 .resident
@@ -286,6 +314,10 @@ impl ExpertSlots {
                 })
                 .collect();
             candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+            eligible = candidates.len();
+            if let (Phase::Decode, Some(q)) = (phase, &mut self.query) {
+                (queries, predicted_reuse) = q.reorder(&mut candidates, evict, self.step);
+            }
             let victims = candidates[..evict]
                 .iter()
                 .rev()
@@ -300,6 +332,9 @@ impl ExpertSlots {
             discarded_seeds: pending_before_drop - self.pending.len(),
             misses: misses.len(),
             evictions: evict,
+            candidates: eligible,
+            queries,
+            predicted_reuse,
         };
         self.resident.extend(hits);
 

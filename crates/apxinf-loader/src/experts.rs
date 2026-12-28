@@ -3,6 +3,9 @@
 //! The caller owns the slot buffers and the execution stream. This module only
 //! maps already selected expert IDs to slots and loads their bytes on misses.
 
+mod policy;
+pub use policy::{Candidate, Decayed, EvictionPolicy};
+
 use crate::MappedFile;
 use rayon::prelude::*;
 use std::io::{Error, ErrorKind, Result};
@@ -40,15 +43,21 @@ impl Usage {
         )
     }
 
-    fn score(&self, step: u64) -> f64 {
+    fn candidate(&self, expert: usize, step: u64) -> Candidate {
         let (recent, sustained) = self.decayed(step);
-        recent + sustained * 0.18
+        Candidate {
+            expert,
+            visit: step,
+            age: step - self.last,
+            decayed: recent + sustained * 0.18,
+        }
     }
 }
 
 /// An opt-in cache for one immutable set of expert weights in one layer.
 /// Recreate it if the backing weights or slot buffers change.
 pub struct ExpertSlots {
+    policy: Box<dyn EvictionPolicy>,
     usage: Vec<Usage>,
     // Oldest first, to break ties in the decayed scores.
     resident: Vec<usize>,
@@ -62,6 +71,15 @@ pub struct ExpertSlots {
 impl ExpertSlots {
     /// Bound resident experts by capacity and each fill by the number of misses.
     pub fn new(experts: usize, capacity: usize, batch_limit: usize) -> Result<Self> {
+        Self::with_policy(experts, capacity, batch_limit, Decayed)
+    }
+
+    pub fn with_policy(
+        experts: usize,
+        capacity: usize,
+        batch_limit: usize,
+        policy: impl EvictionPolicy + 'static,
+    ) -> Result<Self> {
         if capacity == 0 || capacity > experts || batch_limit == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -69,6 +87,7 @@ impl ExpertSlots {
             ));
         }
         Ok(Self {
+            policy: Box::new(policy),
             usage: (0..experts).map(|_| Usage::default()).collect(),
             resident: Vec::with_capacity(capacity),
             pending: Vec::new(),
@@ -145,6 +164,9 @@ impl ExpertSlots {
         let mut admit = Vec::new();
         for id in needed {
             let usage = &mut self.usage[id];
+            if usage.last != 0 {
+                self.policy.observe_gap(id, self.step - usage.last);
+            }
             let (recent, sustained) = usage.decayed(self.step);
             usage.recent = recent + weight;
             usage.sustained = sustained + weight;
@@ -174,7 +196,12 @@ impl ExpertSlots {
             let mut candidates: Vec<_> = self
                 .resident
                 .iter()
-                .map(|&id| (id, self.usage[id].score(self.step)))
+                .map(|&id| {
+                    (
+                        id,
+                        self.policy.score(self.usage[id].candidate(id, self.step)),
+                    )
+                })
                 .collect();
             candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
             let victims = candidates[..evict]

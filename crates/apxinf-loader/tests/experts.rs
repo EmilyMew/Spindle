@@ -338,3 +338,20 @@ fn seeded_slot_replay() {
         assert_eq!(result, expected, "capacity {capacity}, seeds {seeds}");
     }
 }
+
+#[test]
+fn custom_ranking_cannot_evict_hits_or_change_fill_order() {
+    use apxinf_loader::experts::{Candidate, EvictionPolicy};
+    struct HighIdFirst;
+    impl EvictionPolicy for HighIdFirst {
+        fn score(&self, c: Candidate) -> f64 {
+            -(c.expert as f64)
+        }
+    }
+    let mut cache = ExpertSlots::with_policy(8, 4, 2, HighIdFirst).unwrap();
+    let slots = cache
+        .ensure(&[0, 1, 2, 3], Phase::Decode, |_| Ok(()))
+        .unwrap();
+    let next = cache.ensure(&[4, 5, 3], Phase::Decode, |_| Ok(())).unwrap();
+    assert_eq!(next, [slots[2], slots[1], slots[3]]);
+}

@@ -97,6 +97,33 @@ impl ExpertSlots {
         })
     }
 
+    /// Create a fresh GH decode bank. Counts combine every prefill pass.
+    /// Positions count tokens across passes, not individual top-k entries.
+    pub fn with_gh(
+        capacity: usize,
+        batch_limit: usize,
+        period: u8,
+        counts: &[usize],
+        positions: usize,
+    ) -> Result<Self> {
+        if !matches!(period, 1 | 3)
+            || positions == 0
+            || positions % period as usize != 0
+            || counts.iter().any(|&n| n > positions)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid GH prompt statistics",
+            ));
+        }
+        Self::with_policy(
+            counts.len(),
+            capacity,
+            batch_limit,
+            policy::Gh::new(period.into(), counts, positions),
+        )
+    }
+
     /// Publish a completed prefill copy into slots 0..ranked.len(), in rank order.
     /// Only valid on a fresh cache. Call after every plane has been materialized.
     /// An empty list selects ascending free-slot order without seeding.

@@ -41,6 +41,10 @@ outside this path. Use the example below for measurements.
   of each layer. Rank by frequency, most recent token and lower ID. A seed
   earns usage history only when requested. On misses, discard low-ranked
   unused seeds before evicting confirmed residents. Protect the whole top-8.
+* `APXINF_INKLING2_POLICY=304` keeps the original decayed score.
+  Opt in to `gh` for a closed-gap bonus and a fading prompt prior. GH counts
+  every prefill pass, even with cold slots. Seeding still uses the last pass
+  only. A new request clears all history. No future routes are consulted.
 * Each decode visit reads only missing rows, then materializes updates for
   all four planes before publishing owners. The implementation uses functional
   MLX slice updates. Temporary copies, compact prefill buffers, prepared

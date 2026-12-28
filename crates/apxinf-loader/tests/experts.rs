@@ -355,3 +355,99 @@ fn custom_ranking_cannot_evict_hits_or_change_fill_order() {
     let next = cache.ensure(&[4, 5, 3], Phase::Decode, |_| Ok(())).unwrap();
     assert_eq!(next, [slots[2], slots[1], slots[3]]);
 }
+
+#[test]
+fn gh_rejects_invalid_statistics() {
+    for (period, n, count) in [(0, 4, 1), (2, 4, 1), (3, 4, 1), (1, 4, 5), (1, 0, 0)] {
+        assert!(ExpertSlots::with_gh(8, 8, period, &[count; 16], n).is_err());
+    }
+}
+
+// Independent active set. Recompute the score from complete visit timestamps
+// instead of maintaining a ring or reusing the production scoring functions.
+#[test]
+fn gh_matches_prefix_replay() {
+    for period in [1u8, 3] {
+        let p = period as usize;
+        let counts: Vec<_> = (0..32).map(|i| (i % 4) * p).collect();
+        for cap in [8, 14, 23] {
+            for seeded in [false, true] {
+                let mut map = ExpertSlots::with_gh(cap, 8, period, &counts, 12 * p).unwrap();
+                let mut pending: Vec<_> = (0..if seeded { cap } else { 0 }).collect();
+                map.prime(&pending).unwrap();
+                let mut active = Vec::<usize>::new();
+                let mut times = vec![Vec::<usize>::new(); 32];
+                let mut rng = 39u32;
+                for t in 1..=144 {
+                    let mut ids = vec![];
+                    while ids.len() < 8 {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let id = ((rng >> 16) % 32) as usize;
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    let expected: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !active.contains(id) && !pending.contains(id))
+                        .collect();
+                    let mut missing = vec![];
+                    map.ensure(&ids, Phase::Decode, |batch| {
+                        missing.extend(batch.iter().map(|f| f.expert));
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        missing, expected,
+                        "p={period},cap={cap},seed={seeded},visit={t}"
+                    );
+                    let (hits, new): (Vec<_>, Vec<_>) =
+                        ids.iter().copied().partition(|id| active.contains(id));
+                    active.retain(|id| !ids.contains(id));
+                    pending.retain(|id| !ids.contains(id));
+                    let score = |id: usize| {
+                        let h = &times[id];
+                        let mut fast = 0.0;
+                        let mut slow = 0.0;
+                        let mut prev = 0;
+                        for &when in h {
+                            fast = fast * (-((when - prev) as f64) / 8.).exp2() + 1.;
+                            slow = slow * (-((when - prev) as f64) / 64.).exp2() + 1.;
+                            prev = when;
+                        }
+                        let a = t - prev;
+                        let gaps: Vec<_> =
+                            h.windows(2).rev().take(3).map(|w| w[1] - w[0]).collect();
+                        let u: usize = gaps
+                            .iter()
+                            .copied()
+                            .filter(|&g| g > a && g <= a + p)
+                            .map(|g| a + p + 1 - g)
+                            .sum();
+                        fast * (-(a as f64) / 8.).exp2()
+                            + 0.18 * (slow * (-(a as f64) / 64.).exp2())
+                            + 1.5 * u as f64 / (p * (1 + gaps.len())) as f64
+                            + (8 * counts[id]) as f64 / (12 * p) as f64
+                                * (-(t as f64) / (8 * p) as f64).exp2()
+                    };
+                    while active.len() + 8 > cap {
+                        let victim = active
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| score(**a).total_cmp(&score(**b)))
+                            .unwrap()
+                            .0;
+                        active.remove(victim);
+                    }
+                    active.extend(hits);
+                    active.extend(new);
+                    pending.truncate(cap - active.len());
+                    for id in ids {
+                        times[id].push(t);
+                    }
+                }
+            }
+        }
+    }
+}

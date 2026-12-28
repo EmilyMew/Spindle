@@ -8,6 +8,29 @@ use std::{collections::HashMap, fs::File, io::Read, path::Path};
 pub const SHARD: &str = "model-00001-of-00001.safetensors";
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Ranking {
+    Decayed,
+    Gh,
+}
+
+impl Ranking {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "304" => Ok(Self::Decayed),
+            "gh" => Ok(Self::Gh),
+            _ => Err(Error::Contract("expected Mini policy 304 or gh")),
+        }
+    }
+    pub fn from_env() -> Result<Self> {
+        let name = std::env::var_os("APXINF_INKLING2_POLICY").unwrap_or_else(|| "304".into());
+        Self::parse(
+            name.to_str()
+                .ok_or(Error::Contract("invalid Mini policy"))?,
+        )
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Seed {
     Cold,
     Freq8,
@@ -161,6 +184,7 @@ pub struct MiniInfo {
     /// Legacy groups and seed policy. Use plan for effective capacities.
     pub options: Options,
     pub plan: CapacityPlan,
+    pub ranking: Ranking,
     pub logical_bytes: usize,
     pub fixed_text_bytes: usize,
     pub skipped_vision_bytes: usize,
@@ -188,7 +212,9 @@ impl Layout {
         }
         let mut bytes = vec![0; n as usize];
         file.read_exact(&mut bytes)?;
-        Self::with_plan(&bytes, size, options, CapacityPlan::from_env(options)?)
+        let mut layout = Self::with_plan(&bytes, size, options, CapacityPlan::from_env(options)?)?;
+        layout.info.ranking = Ranking::from_env()?;
+        Ok(layout)
     }
 
     pub(super) fn with_plan(
@@ -208,6 +234,7 @@ impl Layout {
             options,
             plan,
             logical_bytes: plan.check_budget(0)?,
+            ranking: Ranking::Decayed,
             fixed_text_bytes: 0,
             skipped_vision_bytes: 0,
             expert_bytes: 0,

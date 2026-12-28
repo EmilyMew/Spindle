@@ -49,3 +49,14 @@ The [integration tests](tests/experts.rs) cover bounded fills, route order,
 failure recovery and checked reads from multiple mapped shards. A model runtime
 must separately validate its checkpoint layout, device synchronization and
 generation outputs.
+
+### Optional GH ranking
+
+`ExpertSlots::with_gh` takes one prefill count per expert, the number of
+token positions across passes, and a layer period p of 1 or 3. At local
+decode visit t, start with the ordinary score. For the last m (up to 3)
+completed use intervals g and current age a, sum p+1−(g−a) where
+1 ≤ g−a ≤ p. Add 1.5 times this sum divided by p(m+1), then add
+8 times the prefill inclusion frequency times 2^(−t/(8p)).
+The first use closes no gap. Keep history across evictions, discard it with
+the bank on request reset. Use `prime` separately for preloaded rows.

@@ -101,3 +101,11 @@ fn explicit_layers_and_budget_edges() {
         assert!(CapacityPlan::parse(base, Some(&bad), None).is_err());
     }
 }
+
+#[test]
+fn ranking_is_explicit() {
+    use mini_layout::Ranking;
+    assert_eq!(Ranking::parse("304").unwrap(), Ranking::Decayed);
+    assert_eq!(Ranking::parse("gh").unwrap(), Ranking::Gh);
+    assert!(Ranking::parse("oracle").is_err());
+}

@@ -2,7 +2,7 @@
 //! File reads create fresh arrays. All updates are functional MLX operations.
 use super::{
     config::QuantSpec,
-    mini_layout::{self, Layout, MiniInfo, Options, Seed, SHARD},
+    mini_layout::{self, Layout, MiniInfo, Options, Ranking, Seed, SHARD},
     weights::{ExpertProjWeight, LayerExperts},
     Config,
 };
@@ -61,6 +61,7 @@ pub struct CacheStats {
 }
 
 struct Bank {
+    prompt: [usize; 128],
     map: ExpertSlots,
     planes: Vec<Array>,
     owners: Vec<u32>,
@@ -73,6 +74,8 @@ pub(super) struct CachedExperts {
     spec: QuantSpec,
     global: Option<[Array; 2]>,
     seed: Seed,
+    ranking: Ranking,
+    period: u8,
     cap: usize,
     prepared_fixed_bytes: u64,
     row_bytes: u64,
@@ -171,6 +174,7 @@ pub(super) fn load(
         }
         stream.eval(&planes)?;
         let state = RefCell::new(Bank {
+            prompt: [0; 128],
             map: empty_map(cap, &[])?,
             planes,
             owners: vec![0; cap],
@@ -182,6 +186,8 @@ pub(super) fn load(
             spec,
             global,
             seed: options.seed,
+            ranking: layout.info.ranking,
+            period: if (6..18).contains(&i) { 3 } else { 1 },
             cap,
             prepared_fixed_bytes: prepared as u64,
             row_bytes,
@@ -196,6 +202,7 @@ type ProjectionPair = (ExpertProjWeight, ExpertProjWeight, Array);
 impl CachedExperts {
     pub(super) fn reset(&self) -> Result<()> {
         let mut bank = self.state.borrow_mut();
+        bank.prompt.fill(0);
         bank.map = empty_map(self.cap, &[])?;
         bank.stats = CacheStats::default();
         Ok(())
@@ -269,10 +276,19 @@ impl CachedExperts {
             let local: Vec<_> = ids.iter().map(|&k| rank[k as usize]).collect();
             let packed = self.files.read_rows(&self.fields, &rows)?;
             bank.stats.prefill_bytes += self.row_bytes * rows.len() as u64;
+            if self.ranking == Ranking::Gh {
+                for &id in &ids {
+                    bank.prompt[id as usize] += 1;
+                }
+            }
             // Compact prefill may touch more experts than the bank can hold.
             // Seed only the final visit. Both consumers read immutable packed planes.
-            if last_pass && self.seed != Seed::Cold {
-                let order = mini_layout::seeds(&ids, self.cap, self.seed);
+            let order = if last_pass {
+                mini_layout::seeds(&ids, self.cap, self.seed)
+            } else {
+                Vec::new()
+            };
+            if !order.is_empty() {
                 let src: Vec<_> = order.iter().map(|&k| rank[k]).collect();
                 let src = Array::from_u32(stream, &[src.len()], &src)?;
                 let mut next = Vec::new();
@@ -284,8 +300,24 @@ impl CachedExperts {
                 for (j, &id) in order.iter().enumerate() {
                     bank.owners[j] = id as u32;
                 }
-                bank.map = empty_map(self.cap, &order)?;
+
                 bank.stats.seed_bytes += self.row_bytes * order.len() as u64;
+            }
+            if last_pass {
+                bank.map = match self.ranking {
+                    Ranking::Decayed => empty_map(self.cap, &order)?,
+                    Ranking::Gh => {
+                        let mut map = ExpertSlots::with_gh(
+                            self.cap,
+                            8,
+                            self.period,
+                            &bank.prompt,
+                            (ids.len() / 8) * self.period as usize,
+                        )?;
+                        map.prime(&order)?;
+                        map
+                    }
+                };
             }
             return self.project(stream, &packed, &rows, &local, indices.shape());
         }
@@ -298,6 +330,7 @@ impl CachedExperts {
             planes,
             owners,
             stats,
+            ..
         } = &mut *bank;
         let slots = map.ensure(&request, Phase::Decode, |fills| {
             // One fill at most (top-8). Publish only after all four planes

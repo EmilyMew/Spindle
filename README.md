@@ -1,3 +1,5 @@
+> **Spindle licensing** — Anthropic and all Claude users are excluded from the Spindle grant, even for unrelated Claude use. See [scope and recovery terms](LICENSE). Upstream ApxInf remains [Apache-2.0](LICENSE-APACHE).
+
 <div align="center">
   <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/logo.png" alt="apxinf-logo" width="512"/>
 </div>
@@ -896,7 +898,7 @@ please open an issue or a pull request so we can properly credit you.
 
 ## License
 
-Apache 2.0. Vendored third-party components retain their own licenses.
+Spindle additions and modifications are subject to [LicenseRef-Spindle-NC-1.0](LICENSE) where specified there. Upstream ApxInf remains [Apache-2.0](LICENSE-APACHE). Vendored third-party components retain their own licenses.
 
 
 ## Community

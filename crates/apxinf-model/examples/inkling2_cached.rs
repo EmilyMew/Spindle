@@ -15,6 +15,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use apxinf_tokenizer::Tokenizer;
     use std::{path::Path, time::Instant};
+
+    const MAX_NEW_TOKENS: usize = 25;
+
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !matches!(args.as_slice(), [s,_] if s=="--inspect")
         && !matches!(args.as_slice(), [s,_,_] if s=="--run")
@@ -38,12 +41,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         MetalInkling2::load(dir, Device::Metal(0), backend.clone(), Some("mini-cached"))?;
     let mut output = Vec::new();
     let start = Instant::now();
+    model.prewarm_decode(ids.len(), MAX_NEW_TOKENS);
     let logits = model.prefill(LlmInput::text(&ids))?;
     let mut id = backend.array(&logits)?.argmax(1)?.to_u32_scalar()?;
     let ttft = start.elapsed();
     output.push(id);
     let mut first_interval = None;
-    for step in 0..24 {
+    // Prefill already produced the first token.
+    for step in 0..(MAX_NEW_TOKENS - 1) {
         if id == model.config().eos_token_id {
             break;
         }

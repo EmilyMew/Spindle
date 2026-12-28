@@ -22,8 +22,6 @@ pub mod moe_qmv;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
-pub use quantized::Quantized;
-#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use array::{
     file_rows::{FileRows, MetalFiles},
     DEFAULT_CACHE_LIMIT_BYTES,
@@ -38,6 +36,8 @@ pub use array::{
 pub use backend::{greedy_token_arrays, MlxBackend};
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use device_caps::MetalDeviceCaps;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use quantized::Quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub mod fusions;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

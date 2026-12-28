@@ -48,8 +48,12 @@ outside this path. Use the example below for measurements.
   every prefill pass, even with cold slots. Seeding still uses the last pass
   only. A new request clears all history. No future routes are consulted.
 * Each decode visit reads only missing rows, then materializes updates for
-  all four planes before publishing owners. The implementation uses functional
-  MLX slice updates. Temporary copies, compact prefill buffers, prepared
+  all four planes before publishing owners. `APXINF_INKLING2_FILL=slice`
+  (default) applies one functional MLX update per contiguous destination run
+  per plane. The experimental `splice` mode concatenates resident and incoming
+  slices once per plane when the destinations are fragmented. It keeps the
+  original path for a single run. Slot selection and file reads are unchanged.
+  Temporary copies, compact prefill buffers, prepared
   tensors, KV, activations and allocator caches can raise the actual peak.
   Seed bytes measure logical copies from prefill, separate from requested file
   bytes. Neither counter measures physical disk traffic. Allocator peak covers
@@ -128,6 +132,22 @@ decode tokens/s when `N > 1`. To isolate later intervals, divide `N - 2` by
 `decode - first_decode` when `N > 2`. Keep TTFT and total request time
 alongside both rates to expose work shifted into prefill. Alternate run
 order across repetitions. Cold describes expert slots, not the OS file cache.
+
+### Comparing decode fills
+
+The smoke test predates `splice`. Check both update methods with synthetic
+Metal arrays first. This test needs the MLX SDK but no checkpoint.
+
+```sh
+cargo test --locked --release -p apxinf-model --features mlx --lib \
+  mini_splice_matches_slice_on_metal -- --ignored --test-threads=1
+```
+
+Check `mini_cached_matches_eager` with `APXINF_INKLING2_FILL=splice` before
+timing. Compare `slice` and `splice` on the same build with tracing off and
+the same seed mode. Check output IDs, misses, evictions and logical bytes
+for equality. Record peak memory as well as latency. Fewer chained updates
+can trade off against extra views and concatenation overhead.
 
 ## Inkling-2-Small with disk streaming
 

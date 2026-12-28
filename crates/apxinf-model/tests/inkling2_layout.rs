@@ -7,6 +7,59 @@ mod mini_layout;
 use mini_layout::{compact_hint, seeds, Layout, Options, Seed};
 
 #[test]
+fn splice_plan_matches_direct_row_replacement() {
+    use mini_layout::{splice_plan, Span};
+    // Distinguish every resident and packed row, including the two edges.
+    fn check(cap: usize, slots: &[usize]) {
+        let spans = splice_plan(cap, slots).unwrap();
+        let resident: Vec<_> = (0..cap).collect();
+        let packed: Vec<_> = (cap..cap + slots.len()).collect();
+        let mut direct = resident.clone();
+        for (&slot, &value) in slots.iter().zip(&packed) {
+            direct[slot] = value;
+        }
+        let mut actual = Vec::new();
+        for (i, span) in spans.iter().enumerate() {
+            let rows = match span {
+                Span::Resident(r) => &resident[r.clone()],
+                Span::Packed(r) => &packed[r.clone()],
+            };
+            assert!(!rows.is_empty());
+            if i > 0 {
+                assert_ne!(
+                    std::mem::discriminant(span),
+                    std::mem::discriminant(&spans[i - 1])
+                );
+            }
+            actual.extend_from_slice(rows);
+        }
+        assert_eq!(actual, direct, "capacity {cap}, slots {slots:?}");
+    }
+    for cap in 8..=12 {
+        for mask in 1u32..1 << cap {
+            if mask.count_ones() <= 8 {
+                let slots: Vec<_> = (0..cap).filter(|i| mask & (1 << i) != 0).collect();
+                check(cap, &slots);
+            }
+        }
+    }
+    check(128, &[0, 1, 33, 64, 65, 93, 126, 127]);
+    check(128, &[1, 3, 5, 7, 9, 11, 13, 15]);
+}
+
+#[test]
+fn decode_fill_rejects_invalid_mode_and_destinations() {
+    use mini_layout::{splice_plan, FillMode};
+    assert_eq!(FillMode::parse("slice").unwrap(), FillMode::Slice);
+    assert_eq!(FillMode::parse("splice").unwrap(), FillMode::Splice);
+    assert!(FillMode::parse("auto").is_err());
+    for bad in [&[][..], &[1, 1], &[4, 2], &[8], &[usize::MAX]] {
+        assert!(splice_plan(8, bad).is_err());
+    }
+    assert!(splice_plan(16, &[0, 1, 2, 3, 4, 5, 6, 7, 8]).is_err());
+}
+
+#[test]
 fn physical_capacity_follows_checkpoint_layers() {
     let o = Options::parse("32,12,8", "freq_cap").unwrap();
     assert_eq!(

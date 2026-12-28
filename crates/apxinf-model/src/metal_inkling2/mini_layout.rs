@@ -7,6 +7,61 @@ use std::{collections::HashMap, fs::File, io::Read, path::Path};
 
 pub const SHARD: &str = "model-00001-of-00001.safetensors";
 
+/// Physical update of decode planes, independent of slot selection.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum FillMode {
+    Slice,
+    Splice,
+}
+
+impl FillMode {
+    pub(super) fn parse(name: &str) -> Result<Self> {
+        match name {
+            "slice" => Ok(Self::Slice),
+            "splice" => Ok(Self::Splice),
+            _ => Err(Error::Contract("expected Mini fill slice or splice")),
+        }
+    }
+
+    pub(super) fn from_env() -> Result<Self> {
+        let name = std::env::var_os("APXINF_INKLING2_FILL").unwrap_or_else(|| "slice".into());
+        Self::parse(name.to_str().ok_or(Error::Contract("invalid Mini fill"))?)
+    }
+}
+
+/// Leading-axis views in destination order. Packed offsets count incoming
+/// rows, while resident offsets count slots in the original plane.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Span {
+    Resident(std::ops::Range<usize>),
+    Packed(std::ops::Range<usize>),
+}
+
+pub(super) fn splice_plan(cap: usize, slots: &[usize]) -> Result<Vec<Span>> {
+    if slots.is_empty()
+        || slots.len() > 8
+        || slots.iter().any(|&s| s >= cap)
+        || slots.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(Error::Contract("invalid Mini fill destinations"));
+    }
+    let mut spans = Vec::with_capacity(2 * slots.len() + 1);
+    let mut cursor = 0;
+    let mut start = 0;
+    for run in slots.chunk_by(|a, b| *a + 1 == *b) {
+        if cursor < run[0] {
+            spans.push(Span::Resident(cursor..run[0]));
+        }
+        spans.push(Span::Packed(start..start + run.len()));
+        cursor = run[0] + run.len();
+        start += run.len();
+    }
+    if cursor < cap {
+        spans.push(Span::Resident(cursor..cap));
+    }
+    Ok(spans)
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Ranking {
     Decayed,

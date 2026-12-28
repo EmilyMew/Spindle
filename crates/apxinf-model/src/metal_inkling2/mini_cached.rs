@@ -2,12 +2,12 @@
 //! File reads create fresh arrays. All updates are functional MLX operations.
 use super::{
     config::QuantSpec,
-    mini_layout::{self, Layout, MiniInfo, Options, Ranking, Seed, SHARD},
+    mini_layout::{self, FillMode, Layout, MiniInfo, Options, Ranking, Seed, Span, SHARD},
     weights::{ExpertProjWeight, LayerExperts},
     Config,
 };
 use apxinf_core::{Error, Result};
-use apxinf_loader::experts::{ExpertSlots, Phase, VisitStats};
+use apxinf_loader::experts::{ExpertSlots, Fill, Phase, VisitStats};
 use apxinf_mlx::{Array, FileRows, MetalFiles, MlxDType, Stream};
 use std::time::{Duration, Instant};
 use std::{
@@ -44,6 +44,7 @@ pub(super) fn validate(c: &Config) -> Result<()> {
 }
 
 pub fn inspect_mini_cached(dir: &Path) -> Result<MiniInfo> {
+    FillMode::from_env()?;
     let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
     validate(&config)?;
     Ok(Layout::scan(dir, Options::from_env()?)?.info)
@@ -94,6 +95,7 @@ pub(super) struct CachedExperts {
     global: Option<[Array; 2]>,
     seed: Seed,
     ranking: Ranking,
+    fill: FillMode,
     period: u8,
     layer: usize,
     cap: usize,
@@ -114,6 +116,7 @@ pub(super) fn load(
     config: &Config,
 ) -> Result<(HashMap<String, Array>, Vec<LayerExperts>)> {
     validate(config)?;
+    let fill = FillMode::from_env()?;
     let layout = Layout::scan(dir, Options::from_env()?)?;
     let path = dir.join(SHARD);
     let tiny = File::open(&path)?;
@@ -214,6 +217,7 @@ pub(super) fn load(
             global,
             seed: options.seed,
             ranking: layout.info.ranking,
+            fill,
             layer: i,
             period: if (6..18).contains(&i) { 3 } else { 1 },
             cap,
@@ -390,18 +394,7 @@ impl CachedExperts {
             let rows: Vec<_> = sorted.iter().map(|f| f.expert as u32).collect();
             let install = || -> Result<Vec<Array>> {
                 let data = self.files.read_rows(&self.fields, &rows)?;
-                let mut next = planes.clone();
-                let mut begin = 0;
-                while begin < sorted.len() {
-                    let mut end = begin + 1;
-                    while end < sorted.len() && sorted[end].slot == sorted[end - 1].slot + 1 {
-                        end += 1;
-                    }
-                    for (p, source) in next.iter_mut().zip(&data) {
-                        *p = put(p, &source.slice_axis(0, begin, end)?, sorted[begin].slot)?;
-                    }
-                    begin = end;
-                }
+                let next = fill_planes(planes, &data, &sorted, self.fill)?;
                 stream.eval(&next)?;
                 Ok(next)
             };
@@ -438,6 +431,48 @@ impl CachedExperts {
     }
 }
 
+// Keep a single contiguous replacement on the original slice path. For
+// fragmented writes, splice can build each plane from the original resident
+// and incoming views without a chain of intermediate full-plane updates.
+fn fill_planes(
+    planes: &[Array],
+    data: &[Array],
+    sorted: &[Fill],
+    mode: FillMode,
+) -> Result<Vec<Array>> {
+    if planes.len() != 4 || data.len() != planes.len() {
+        return Err(Error::Contract("expected four Mini expert planes"));
+    }
+    if mode == FillMode::Splice && sorted.windows(2).any(|w| w[0].slot + 1 != w[1].slot) {
+        let slots: Vec<_> = sorted.iter().map(|f| f.slot).collect();
+        let spans = mini_layout::splice_plan(planes[0].shape()[0], &slots)?;
+        return planes
+            .iter()
+            .zip(data)
+            .map(|(plane, incoming)| {
+                let parts = spans
+                    .iter()
+                    .map(|span| match span {
+                        Span::Resident(r) => plane.slice_axis(0, r.start, r.end),
+                        Span::Packed(r) => incoming.slice_axis(0, r.start, r.end),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Array::concat(&parts.iter().collect::<Vec<_>>(), 0)
+            })
+            .collect();
+    }
+    let mut next = planes.to_vec();
+    let mut begin = 0;
+    for run in sorted.chunk_by(|a, b| a.slot + 1 == b.slot) {
+        let end = begin + run.len();
+        for (p, source) in next.iter_mut().zip(data) {
+            *p = put(p, &source.slice_axis(0, begin, end)?, run[0].slot)?;
+        }
+        begin = end;
+    }
+    Ok(next)
+}
+
 fn put(plane: &Array, src: &Array, slot: usize) -> Result<Array> {
     let shape = plane.shape();
     plane.slice_update_static(
@@ -445,4 +480,51 @@ fn put(plane: &Array, src: &Array, slot: usize) -> Result<Array> {
         &[slot, 0, 0],
         &[slot + src.shape()[0], shape[1], shape[2]],
     )
+}
+
+#[test]
+#[ignore = "requires MLX on Apple Metal, no checkpoint"]
+fn mini_splice_matches_slice_on_metal() -> Result<()> {
+    let stream = Stream::metal(0)?;
+    let make = |rows: usize, tag: u8| -> Result<Vec<Array>> {
+        [MlxDType::U32, MlxDType::U8, MlxDType::U32, MlxDType::U8]
+            .into_iter()
+            .enumerate()
+            .map(|(i, dtype)| {
+                let shape = [rows, 3 + i, 16];
+                let stride = shape[1] * shape[2] * dtype.size_in_bytes();
+                let bytes: Vec<_> = (0..rows * stride)
+                    .map(|j| {
+                        (j as u8)
+                            .wrapping_mul(37)
+                            .wrapping_add((j / stride) as u8 ^ tag)
+                    })
+                    .collect();
+                Array::from_bytes(&stream, &shape, dtype, &bytes)
+            })
+            .collect()
+    };
+    let mut original = make(18, 0)?;
+    for slots in [&[0, 1, 2][..], &[0, 3, 4, 17], &[1, 3, 5, 7, 9, 11, 13, 15]] {
+        let fills: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, &slot)| Fill {
+                expert: 127 - i,
+                slot,
+            })
+            .collect();
+        let incoming = make(slots.len(), 0x80 | ((slots.len() as u8) << 3))?;
+        let reference = fill_planes(&original, &incoming, &fills, FillMode::Slice)?;
+        let next = fill_planes(&original, &incoming, &fills, FillMode::Splice)?;
+        stream.eval(&reference)?;
+        stream.eval(&next)?;
+        for (a, b) in reference.iter().zip(&next) {
+            assert_eq!(a.shape(), b.shape());
+            assert_eq!(a.dtype(), b.dtype());
+            assert_eq!(a.to_bytes()?, b.to_bytes()?);
+        }
+        original = next;
+    }
+    Ok(())
 }

@@ -63,6 +63,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.mini_cache_stats().unwrap(),
         memory_stats()?
     );
+    if let Some(visits) = model.mini_cache_visits() {
+        for v in visits {
+            println!("{v:?}");
+        }
+    }
     println!("{}", tokenizer.decode(&output)?);
     Ok(())
 }

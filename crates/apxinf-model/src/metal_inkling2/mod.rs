@@ -13,7 +13,7 @@ mod header;
 mod mini_cached;
 mod mini_layout;
 pub use expert_store::{inspect_streaming, StreamingInfo};
-pub use mini_cached::{inspect_mini_cached, CacheStats};
+pub use mini_cached::{inspect_mini_cached, CacheStats, CacheVisit};
 pub use mini_layout::{
     CapacityPlan, MiniInfo, Options as MiniOptions, Ranking as MiniRanking, Seed as MiniSeed,
 };

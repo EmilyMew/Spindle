@@ -46,6 +46,27 @@ fn capture(dir: &Path, variant: &str) -> Result<Vec<Frame>> {
             let seeded =
                 super::super::MiniOptions::from_env()?.seed != super::super::MiniSeed::Cold;
             assert_eq!(stats.seed_bytes > 0, seeded);
+            assert!(stats.redeemed_bytes + stats.discarded_seed_bytes <= stats.seed_bytes);
+            assert!(stats.slot_bytes > 0 && stats.prepared_fixed_bytes > 0);
+            if let Some(visits) = model.mini_cache_visits() {
+                assert_eq!(visits.len(), 25 * 48);
+                for (i, v) in visits.iter().enumerate() {
+                    assert_eq!(v.step, (i / 48) as u64);
+                    assert_eq!((v.layer, v.pass), model.schedule[i % 48]);
+                    if let Some(s) = v.decode {
+                        assert_eq!(s.misses + s.hits + s.redeemed, 8);
+                    }
+                    assert_eq!(v.decode.is_none(), i < 48);
+                }
+                assert_eq!(
+                    visits.iter().map(|v| v.read_bytes).sum::<u64>(),
+                    stats.prefill_bytes + stats.decode_bytes
+                );
+                assert_eq!(
+                    visits.iter().map(|v| v.seed_bytes).sum::<u64>(),
+                    stats.seed_bytes
+                );
+            }
         }
     }
     Ok(frames)

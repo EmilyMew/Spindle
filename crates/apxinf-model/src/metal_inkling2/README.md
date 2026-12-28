@@ -53,12 +53,19 @@ outside this path. Use the example below for measurements.
   bytes. Neither counter measures physical disk traffic. Allocator peak covers
   load and generation. Request timing excludes load and includes seeding.
 
+Set `APXINF_INKLING2_TRACE=1` to collect request-local visit counters.
+`mini_cache_visits()` returns execution order, with prefill at step zero.
+The example prints visits after generation. Each record measures host gather
+time (including route download and waits), not complete GPU execution.
+Tracing grows with request length and affects timing. Keep it off for benchmarks.
+Hits exclude first seed redemptions. Unused seeds can remain at request end.
+
 ### Build and check
 
 Run the portable policy and layout tests without an MLX SDK.
 
 ```sh
-cargo test --locked -p apxinf-loader --features expert-cache --test experts
+cargo test --locked -p apxinf-loader --features expert-cache
 cargo test --locked -p apxinf-model --test inkling2_layout
 ```
 
@@ -81,6 +88,15 @@ do
     --features mlx --lib mini_cached_matches_eager -- --ignored --test-threads=1 || exit 1
   APXINF_INKLING2_SEED="$policy" "$example" --run "$INKLING2_BASE_DIR" "The first step is" || exit 1
 done
+```
+
+For the per-layer GH diagnostic, use the same setup and run:
+
+```sh
+APXINF_INKLING2_LAYER_SLOTS=open APXINF_INKLING2_SEED=freq_cap \
+APXINF_INKLING2_POLICY=gh APXINF_INKLING2_TRACE=1 \
+cargo test --locked --release -p apxinf-model --features mlx --lib \
+  mini_cached_matches_eager -- --ignored --test-threads=1
 ```
 
 The ignored device test loads resident and cached models sequentially. Allow

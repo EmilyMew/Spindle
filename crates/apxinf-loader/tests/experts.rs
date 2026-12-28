@@ -451,3 +451,27 @@ fn gh_matches_prefix_replay() {
         }
     }
 }
+
+#[test]
+fn cpu_replay_accounts_for_seeds_and_uses_no_backing_store() {
+    let replay = || {
+        let mut cache = ExpertSlots::new(8, 4, 2).unwrap();
+        cache.prime(&[0, 1, 2, 3]).unwrap();
+        cache
+            .replay(&[vec![3, 4, 4], vec![4, 5, 6], vec![5, 7, 3]])
+            .unwrap()
+    };
+    let a = replay();
+    assert_eq!(a, replay());
+    assert_eq!(a[0].stats.redeemed, 1);
+    assert_eq!(a[0].stats.discarded_seeds, 1);
+    assert_eq!(a[0].stats.misses, 1);
+    assert_eq!(a[0].slots, [3, 2, 2]);
+    assert_eq!(a[1].stats.discarded_seeds, 2);
+    assert_eq!(a[1].stats.hits, 1);
+    assert_eq!(a[2].stats.evictions, 1);
+    assert_eq!(a[2].stats.visit, 3);
+    for f in a {
+        assert_eq!(f.fills.len(), f.stats.misses);
+    }
+}

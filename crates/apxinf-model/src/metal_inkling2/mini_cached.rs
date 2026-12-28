@@ -7,8 +7,9 @@ use super::{
     Config,
 };
 use apxinf_core::{Error, Result};
-use apxinf_loader::experts::{ExpertSlots, Phase};
+use apxinf_loader::experts::{ExpertSlots, Phase, VisitStats};
 use apxinf_mlx::{Array, FileRows, MetalFiles, MlxDType, Stream};
+use std::time::{Duration, Instant};
 use std::{
     cell::RefCell, collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, rc::Rc,
 };
@@ -58,9 +59,27 @@ pub struct CacheStats {
     pub seed_bytes: u64,
     pub decode_slots: u64,
     pub misses: u64,
+    pub hits: u64,
+    pub redeemed_bytes: u64,
+    pub discarded_seed_bytes: u64,
+    pub evictions: u64,
+}
+
+/// Request-local diagnostics. Step zero is prefill, passes are zero based.
+/// Elapsed time covers host-side gather, including route download and waits.
+#[derive(Clone, Debug)]
+pub struct CacheVisit {
+    pub layer: usize,
+    pub pass: usize,
+    pub step: u64,
+    pub read_bytes: u64,
+    pub seed_bytes: u64,
+    pub decode: Option<VisitStats>,
+    pub elapsed: Duration,
 }
 
 struct Bank {
+    trace: Option<Vec<CacheVisit>>,
     prompt: [usize; 128],
     map: ExpertSlots,
     planes: Vec<Array>,
@@ -76,6 +95,7 @@ pub(super) struct CachedExperts {
     seed: Seed,
     ranking: Ranking,
     period: u8,
+    layer: usize,
     cap: usize,
     prepared_fixed_bytes: u64,
     row_bytes: u64,
@@ -133,6 +153,12 @@ pub(super) fn load(
         .sum();
     layout.info.plan.check_budget(prepared)?;
     let options = layout.info.options;
+    let tracing = match std::env::var("APXINF_INKLING2_TRACE") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return Err(Error::Contract("expected Mini trace 0 or 1")),
+    };
     let mut layers = Vec::new();
     for (i, fields) in layout.planes.into_iter().enumerate() {
         let spec = if i < 20 {
@@ -175,6 +201,7 @@ pub(super) fn load(
         stream.eval(&planes)?;
         let state = RefCell::new(Bank {
             prompt: [0; 128],
+            trace: tracing.then(Vec::new),
             map: empty_map(cap, &[])?,
             planes,
             owners: vec![0; cap],
@@ -187,6 +214,7 @@ pub(super) fn load(
             global,
             seed: options.seed,
             ranking: layout.info.ranking,
+            layer: i,
             period: if (6..18).contains(&i) { 3 } else { 1 },
             cap,
             prepared_fixed_bytes: prepared as u64,
@@ -203,9 +231,16 @@ impl CachedExperts {
     pub(super) fn reset(&self) -> Result<()> {
         let mut bank = self.state.borrow_mut();
         bank.prompt.fill(0);
+        if let Some(trace) = &mut bank.trace {
+            trace.clear();
+        }
         bank.map = empty_map(self.cap, &[])?;
         bank.stats = CacheStats::default();
         Ok(())
+    }
+    pub(super) fn append_trace(&self, out: &mut Vec<CacheVisit>) -> Option<()> {
+        out.extend_from_slice(self.state.borrow().trace.as_ref()?);
+        Some(())
     }
     pub(super) fn stats(&self) -> CacheStats {
         CacheStats {
@@ -252,8 +287,10 @@ impl CachedExperts {
         stream: &Stream,
         indices: &Array,
         prefill: bool,
-        last_pass: bool,
+        pass: usize,
     ) -> Result<ProjectionPair> {
+        let start = self.state.borrow().trace.as_ref().map(|_| Instant::now());
+        let last_pass = pass + 1 == self.period as usize;
         let ids = indices.to_u32_vec()?;
         if ids.is_empty()
             || ids.len() % 8 != 0
@@ -319,7 +356,19 @@ impl CachedExperts {
                     }
                 };
             }
-            return self.project(stream, &packed, &rows, &local, indices.shape());
+            let result = self.project(stream, &packed, &rows, &local, indices.shape())?;
+            if let (Some(trace), Some(start)) = (&mut bank.trace, start) {
+                trace.push(CacheVisit {
+                    layer: self.layer,
+                    pass,
+                    step: 0,
+                    read_bytes: self.row_bytes * rows.len() as u64,
+                    seed_bytes: self.row_bytes * order.len() as u64,
+                    decode: None,
+                    elapsed: start.elapsed(),
+                });
+            }
+            return Ok(result);
         }
         if ids.len() != 8 {
             return Err(Error::Contract("mini-cached requires single-token decode"));
@@ -330,9 +379,10 @@ impl CachedExperts {
             planes,
             owners,
             stats,
+            trace,
             ..
         } = &mut *bank;
-        let slots = map.ensure(&request, Phase::Decode, |fills| {
+        let (slots, visit) = map.ensure_report(&request, Phase::Decode, |fills| {
             // One fill at most (top-8). Publish only after all four planes
             // evaluate. MLX retains earlier immutable versions until last use.
             let mut sorted = fills.to_vec();
@@ -368,7 +418,23 @@ impl CachedExperts {
         }
         stats.decode_slots += slots.len() as u64;
         let local: Vec<_> = slots.into_iter().map(|s| s as u32).collect();
-        self.project(stream, planes, owners, &local, indices.shape())
+        stats.hits += visit.hits as u64;
+        stats.redeemed_bytes += visit.redeemed as u64 * self.row_bytes;
+        stats.discarded_seed_bytes += visit.discarded_seeds as u64 * self.row_bytes;
+        stats.evictions += visit.evictions as u64;
+        let result = self.project(stream, planes, owners, &local, indices.shape())?;
+        if let (Some(trace), Some(start)) = (trace, start) {
+            trace.push(CacheVisit {
+                layer: self.layer,
+                pass,
+                step: 1 + (visit.visit - 1) / self.period as u64,
+                read_bytes: visit.misses as u64 * self.row_bytes,
+                seed_bytes: 0,
+                decode: Some(visit),
+                elapsed: start.elapsed(),
+            });
+        }
+        Ok(result)
     }
 }
 

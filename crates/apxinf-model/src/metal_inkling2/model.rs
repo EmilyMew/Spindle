@@ -1471,6 +1471,28 @@ impl MetalInkling2 {
         matches!(self.variant, Variant::Oq4eStream | Variant::MiniCached)
     }
 
+    /// Snapshot in execution order. Disabled by default and cleared at the next prefill.
+    pub fn mini_cache_visits(&self) -> Option<Vec<super::CacheVisit>> {
+        if self.variant != Variant::MiniCached {
+            return None;
+        }
+        let mut visits = Vec::new();
+        for layer in &self.weights.layers {
+            if let LayerExperts::Cached(c) = &layer.experts {
+                c.append_trace(&mut visits)?;
+            }
+        }
+        visits.sort_by_key(|v| {
+            let index = match v.layer {
+                0..=5 => v.layer,
+                6..=17 => v.layer + 12 * v.pass,
+                _ => v.layer + 24,
+            };
+            (v.step, index)
+        });
+        Some(visits)
+    }
+
     /// Logical expert bytes and decode slot accesses in this request.
     pub fn mini_cache_stats(&self) -> Option<super::CacheStats> {
         if self.variant != Variant::MiniCached {
@@ -1488,6 +1510,10 @@ impl MetalInkling2 {
                 total.decode_bytes += s.decode_bytes;
                 total.decode_slots += s.decode_slots;
                 total.misses += s.misses;
+                total.hits += s.hits;
+                total.redeemed_bytes += s.redeemed_bytes;
+                total.discarded_seed_bytes += s.discarded_seed_bytes;
+                total.evictions += s.evictions;
             }
         }
         Some(total)
@@ -2394,8 +2420,7 @@ impl MetalInkling2 {
         let (w13, w2, inds) = match &layer.experts {
             LayerExperts::Resident { w13, w2 } => (w13, w2, inds),
             LayerExperts::Cached(experts) => {
-                let last = !(6..18).contains(&layer.layer_idx) || loop_pass == 2;
-                active = experts.gather(stream, &inds, prefill, last)?;
+                active = experts.gather(stream, &inds, prefill, loop_pass)?;
                 (&active.0, &active.1, active.2)
             }
             LayerExperts::Streamed(experts) => {

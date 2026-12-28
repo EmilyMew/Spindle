@@ -54,6 +54,24 @@ impl Usage {
     }
 }
 
+/// Counts are distinct experts, not route positions. Hits exclude redeemed seeds.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisitStats {
+    pub visit: u64,
+    pub hits: usize,
+    pub redeemed: usize,
+    pub discarded_seeds: usize,
+    pub misses: usize,
+    pub evictions: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReplayFrame {
+    pub stats: VisitStats,
+    pub slots: Vec<usize>,
+    pub fills: Vec<Fill>,
+}
+
 /// An opt-in cache for one immutable set of expert weights in one layer.
 /// Recreate it if the backing weights or slot buffers change.
 pub struct ExpertSlots {
@@ -155,8 +173,38 @@ impl ExpertSlots {
         &mut self,
         ids: &[usize],
         phase: Phase,
-        mut fill: impl FnMut(&[Fill]) -> Result<()>,
+        fill: impl FnMut(&[Fill]) -> Result<()>,
     ) -> Result<Vec<usize>> {
+        self.ensure_report(ids, phase, fill).map(|pair| pair.0)
+    }
+
+    /// Replay one layer with simulated writes. Consume the map so those writes
+    /// can never be mistaken for actual weight loads in a live bank.
+    pub fn replay(mut self, routes: &[Vec<usize>]) -> Result<Vec<ReplayFrame>> {
+        routes
+            .iter()
+            .map(|ids| {
+                let mut fills = Vec::new();
+                let (slots, stats) = self.ensure_report(ids, Phase::Decode, |batch| {
+                    fills.extend_from_slice(batch);
+                    Ok(())
+                })?;
+                Ok(ReplayFrame {
+                    stats,
+                    slots,
+                    fills,
+                })
+            })
+            .collect()
+    }
+
+    /// Same publication rules as ensure. Emit a report only on success.
+    pub fn ensure_report(
+        &mut self,
+        ids: &[usize],
+        phase: Phase,
+        mut fill: impl FnMut(&[Fill]) -> Result<()>,
+    ) -> Result<(Vec<usize>, VisitStats)> {
         let capacity = self.free.len() + self.resident.len() + self.pending.len();
         let mut needed = Vec::with_capacity(ids.len().min(capacity));
         for &id in ids {
@@ -177,7 +225,13 @@ impl ExpertSlots {
             }
         }
         if needed.is_empty() {
-            return Ok(Vec::new());
+            return Ok((
+                Vec::new(),
+                VisitStats {
+                    visit: self.step,
+                    ..Default::default()
+                },
+            ));
         }
 
         self.step += 1;
@@ -214,6 +268,7 @@ impl ExpertSlots {
         self.resident.retain(|&id| self.usage[id].last != self.step);
         // Preserve every demanded row. Reclaim the lowest unused seeds
         // before considering even the coldest confirmed resident.
+        let pending_before_drop = self.pending.len();
         while misses.len() > self.free.len() {
             let Some(id) = self.pending.pop() else { break };
             self.free.push(self.usage[id].slot.take().unwrap());
@@ -238,6 +293,14 @@ impl ExpertSlots {
             self.free.splice(..0, victims);
             self.resident.retain(|&id| self.usage[id].slot.is_some());
         }
+        let stats = VisitStats {
+            visit: self.step,
+            hits: hits.len(),
+            redeemed: admit.len() - misses.len(),
+            discarded_seeds: pending_before_drop - self.pending.len(),
+            misses: misses.len(),
+            evictions: evict,
+        };
         self.resident.extend(hits);
 
         // Leave destinations on the free list until the entire fill commits.
@@ -263,7 +326,10 @@ impl ExpertSlots {
             self.usage[expert].slot = Some(slot);
         }
         self.resident.extend(admit);
-        Ok(ids.iter().map(|&id| self.usage[id].slot.unwrap()).collect())
+        Ok((
+            ids.iter().map(|&id| self.usage[id].slot.unwrap()).collect(),
+            stats,
+        ))
     }
 }
 

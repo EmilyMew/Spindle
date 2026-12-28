@@ -2,7 +2,9 @@
 
 ## Mini Base with cached experts
 
-**Experimental, pending Apple Silicon validation.** Select `mini-cached` explicitly.
+**Experimental.** A single Mini Base request completed prefill and greedy
+decode on Apple Metal. Independent numerical parity and performance
+validation remain open. Select `mini-cached` explicitly.
 The default Mini path remains resident. This variant targets the original
 `thinkingmachines/Inkling-2-Mini-Base` single shard
 `model-00001-of-00001.safetensors` on Metal device 0. Keep the file immutable
@@ -105,6 +107,27 @@ memory for the full resident reference. Both run eager with the same synthetic
 logit bytes and greedy IDs on all 50 frames. Diagnostic route downloads affect
 timing. Use separate example runs for TTFT, first decode interval, decode time
 and end-to-end time with identical inputs and output lengths.
+
+### Timing cached decode
+
+Use the release example above with tracing disabled. Hold the prompt,
+checkpoint, policy and capacity fixed. Change one setting at a time.
+
+```sh
+for seed in cold freq_cap
+do
+  APXINF_INKLING2_LAYER_SLOTS=open APXINF_INKLING2_SEED="$seed" \
+  APXINF_INKLING2_POLICY=304 APXINF_INKLING2_TRACE=0 \
+  "$example" --run "$INKLING2_BASE_DIR" "${PROMPT:?set a short text prompt}" || exit 1
+done
+```
+
+Compare output token IDs before comparing times. For `N` generated tokens,
+the first token belongs to TTFT. Divide `N - 1` by `decode` in seconds for
+decode tokens/s when `N > 1`. To isolate later intervals, divide `N - 2` by
+`decode - first_decode` when `N > 2`. Keep TTFT and total request time
+alongside both rates to expose work shifted into prefill. Alternate run
+order across repetitions. Cold describes expert slots, not the OS file cache.
 
 ## Inkling-2-Small with disk streaming
 

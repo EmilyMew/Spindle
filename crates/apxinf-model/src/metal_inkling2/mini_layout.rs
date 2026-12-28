@@ -64,9 +64,104 @@ impl Options {
     }
 }
 
+/// Conservative logical charge for fixed weights in the reference replay.
+/// Distinct from the text bytes in the checkpoint and device allocator peak.
+pub const FIXED_RESERVE: usize = 3_897_893_888;
+const SIX_GIB: usize = 6 << 30;
+const OPEN: [usize; 24] = [
+    14, 14, 16, 15, 11, 18, 31, 26, 23, 23, 25, 31, 31, 22, 25, 30, 36, 39, 15, 13, 11, 19, 15, 15,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapacityPlan {
+    layers: [usize; 24],
+    pub budget_bytes: Option<usize>,
+}
+
+impl CapacityPlan {
+    /// A per-layer override replaces the three legacy groups. The named open
+    /// profile always enforces its ceiling, even with a larger caller budget.
+    pub fn parse(grouped: Options, layers: Option<&str>, budget: Option<&str>) -> Result<Self> {
+        let mut budget_bytes = budget
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| Error::Contract("invalid Mini logical budget in bytes"))
+            })
+            .transpose()?;
+        let layers = match layers {
+            None => std::array::from_fn(|i| grouped.capacity(i)),
+            Some("open") => {
+                budget_bytes = Some(budget_bytes.unwrap_or(SIX_GIB).min(SIX_GIB));
+                OPEN
+            }
+            Some(csv) => csv
+                .split(',')
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .ok_or(Error::Contract("expected open or 24 Mini capacities"))?,
+        };
+        if layers.iter().any(|c| !(8..=128).contains(c)) {
+            return Err(Error::Contract("Mini layer capacity outside 8..=128"));
+        }
+        let plan = Self {
+            layers,
+            budget_bytes,
+        };
+        plan.check_budget(0)?;
+        Ok(plan)
+    }
+
+    fn from_env(options: Options) -> Result<Self> {
+        let env = |name| {
+            std::env::var_os(name)
+                .map(|v| {
+                    v.into_string()
+                        .map_err(|_| Error::Other(format!("invalid UTF-8 in {name}")))
+                })
+                .transpose()
+        };
+        Self::parse(
+            options,
+            env("APXINF_INKLING2_LAYER_SLOTS")?.as_deref(),
+            env("APXINF_INKLING2_BUDGET_BYTES")?.as_deref(),
+        )
+    }
+
+    pub fn capacity(&self, i: usize) -> usize {
+        self.layers[i]
+    }
+
+    pub fn slot_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c * if i < 20 { 4_478_976 } else { 8_211_456 })
+            .sum()
+    }
+
+    pub fn check_budget(&self, prepared: usize) -> Result<usize> {
+        let total = prepared
+            .max(FIXED_RESERVE)
+            .checked_add(self.slot_bytes())
+            .ok_or(Error::Contract("Mini logical budget overflow"))?;
+        if let Some(limit) = self.budget_bytes.filter(|&limit| total > limit) {
+            return Err(Error::Other(format!(
+                "Mini logical charge {total} exceeds {} bytes",
+                limit
+            )));
+        }
+        Ok(total)
+    }
+}
+
 #[derive(Debug)]
 pub struct MiniInfo {
+    /// Legacy groups and seed policy. Use plan for effective capacities.
     pub options: Options,
+    pub plan: CapacityPlan,
+    pub logical_bytes: usize,
     pub fixed_text_bytes: usize,
     pub skipped_vision_bytes: usize,
     pub expert_bytes: usize,
@@ -93,10 +188,15 @@ impl Layout {
         }
         let mut bytes = vec![0; n as usize];
         file.read_exact(&mut bytes)?;
-        Self::plan(&bytes, size, options)
+        Self::with_plan(&bytes, size, options, CapacityPlan::from_env(options)?)
     }
 
-    pub fn plan(bytes: &[u8], size: usize, options: Options) -> Result<Self> {
+    pub(super) fn with_plan(
+        bytes: &[u8],
+        size: usize,
+        options: Options,
+        plan: CapacityPlan,
+    ) -> Result<Self> {
         let base = 8 + bytes.len();
         let mut parser = serde_json::Deserializer::from_slice(bytes);
         let mut tensors = parser
@@ -106,6 +206,8 @@ impl Layout {
         let mut intervals = Vec::new();
         let mut info = MiniInfo {
             options,
+            plan,
+            logical_bytes: plan.check_budget(0)?,
             fixed_text_bytes: 0,
             skipped_vision_bytes: 0,
             expert_bytes: 0,
@@ -172,7 +274,7 @@ impl Layout {
                     }
                     let bytes = t.data_offsets[1] - t.data_offsets[0];
                     info.expert_bytes += bytes;
-                    info.slot_bytes += bytes / 128 * options.capacity(i);
+                    info.slot_bytes += bytes / 128 * plan.capacity(i);
                     fields.push(t);
                 }
                 for (suffix, len) in [("_amax", 128), ("_outer_scale_denominator", 1)] {
@@ -201,6 +303,9 @@ impl Layout {
         for name in fixed_keys {
             let t = &tensors[name];
             schema.update(format!("{name} {} {:?}\n", t.dtype, t.shape));
+        }
+        if info.slot_bytes != plan.slot_bytes() {
+            return Err(Error::Contract("Mini slot byte mismatch"));
         }
         if info.fixed_text_bytes != 3_218_914_464
             || format!("{:x}", schema.finalize())

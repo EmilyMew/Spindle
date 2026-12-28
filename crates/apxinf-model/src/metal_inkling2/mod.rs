@@ -14,7 +14,7 @@ mod mini_cached;
 mod mini_layout;
 pub use expert_store::{inspect_streaming, StreamingInfo};
 pub use mini_cached::{inspect_mini_cached, CacheStats};
-pub use mini_layout::{MiniInfo, Options as MiniOptions, Seed as MiniSeed};
+pub use mini_layout::{CapacityPlan, MiniInfo, Options as MiniOptions, Seed as MiniSeed};
 pub mod model;
 mod ngram;
 pub mod weights;

@@ -50,6 +50,9 @@ pub fn inspect_mini_cached(dir: &Path) -> Result<MiniInfo> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheStats {
+    /// Logical fixed tensor bytes after sanitization, before model assembly.
+    pub prepared_fixed_bytes: u64,
+    pub slot_bytes: u64,
     pub prefill_bytes: u64,
     pub decode_bytes: u64,
     pub seed_bytes: u64,
@@ -71,6 +74,7 @@ pub(super) struct CachedExperts {
     global: Option<[Array; 2]>,
     seed: Seed,
     cap: usize,
+    prepared_fixed_bytes: u64,
     row_bytes: u64,
     state: RefCell<Bank>,
 }
@@ -120,6 +124,11 @@ pub(super) fn load(
         raw.insert(name, array);
     }
     let mut fixed = super::weights::sanitize_original_weights(stream, config, raw, true)?;
+    let prepared: usize = fixed
+        .values()
+        .map(|a| a.numel() * a.dtype().size_in_bytes())
+        .sum();
+    layout.info.plan.check_budget(prepared)?;
     let options = layout.info.options;
     let mut layers = Vec::new();
     for (i, fields) in layout.planes.into_iter().enumerate() {
@@ -138,7 +147,7 @@ pub(super) fn load(
         } else {
             None
         };
-        let cap = options.capacity(i);
+        let cap = layout.info.plan.capacity(i);
         let mut planes = Vec::new();
         let mut rows = Vec::new();
         let mut row_bytes = 0;
@@ -174,6 +183,7 @@ pub(super) fn load(
             global,
             seed: options.seed,
             cap,
+            prepared_fixed_bytes: prepared as u64,
             row_bytes,
             state,
         })));
@@ -191,7 +201,11 @@ impl CachedExperts {
         Ok(())
     }
     pub(super) fn stats(&self) -> CacheStats {
-        self.state.borrow().stats
+        CacheStats {
+            prepared_fixed_bytes: self.prepared_fixed_bytes,
+            slot_bytes: self.cap as u64 * self.row_bytes,
+            ..self.state.borrow().stats
+        }
     }
 
     fn project(

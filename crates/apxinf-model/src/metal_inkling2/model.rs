@@ -1480,6 +1480,9 @@ impl MetalInkling2 {
         for layer in &self.weights.layers {
             if let LayerExperts::Cached(c) = &layer.experts {
                 let s = c.stats();
+                // The fixed tensor map belongs to the whole model.
+                total.prepared_fixed_bytes = s.prepared_fixed_bytes;
+                total.slot_bytes += s.slot_bytes;
                 total.prefill_bytes += s.prefill_bytes;
                 total.seed_bytes += s.seed_bytes;
                 total.decode_bytes += s.decode_bytes;

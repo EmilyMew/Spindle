@@ -44,7 +44,8 @@ fn reject_ambiguous_and_truncated_headers() {
     let field = r#""model.llm.x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}"#;
     let opts = Options::parse("48,16,16", "cold").unwrap();
     let check = |s: String, size, expected: &str| {
-        let err = Layout::plan(s.as_bytes(), 8 + s.len() + size, opts)
+        let plan = mini_layout::CapacityPlan::parse(opts, None, None).unwrap();
+        let err = Layout::with_plan(s.as_bytes(), 8 + s.len() + size, opts, plan)
             .err()
             .unwrap();
         assert!(err.to_string().contains(expected), "{err}");
@@ -62,11 +63,41 @@ fn reject_ambiguous_and_truncated_headers() {
 #[ignore = "requires INKLING2_BASE_DIR with original Mini Base shard"]
 fn original_mini_metadata() {
     let path = std::path::PathBuf::from(std::env::var_os("INKLING2_BASE_DIR").unwrap());
-    let layout = Layout::scan(&path, Options::parse("48,16,16", "cold").unwrap()).unwrap();
+    let layout = Layout::scan(&path, Options::from_env().unwrap()).unwrap();
     let i = layout.info;
     assert_eq!(i.skipped_vision_bytes, 636_512_256);
     assert_eq!(i.fixed_text_bytes, 3_218_914_464);
     assert_eq!(i.expert_bytes, 15_670_444_032);
-    assert_eq!(i.slot_bytes, 3_678_732_288);
+    assert_eq!(i.slot_bytes, i.plan.slot_bytes());
+    assert_eq!(i.logical_bytes, i.slot_bytes + mini_layout::FIXED_RESERVE);
     assert_eq!(layout.planes.len(), 24);
+}
+
+#[test]
+fn explicit_layers_and_budget_edges() {
+    use mini_layout::CapacityPlan;
+    let base = Options::parse("48,16,16", "cold").unwrap();
+    let plan = |s, b| CapacityPlan::parse(base, s, b);
+    assert_eq!(plan(None, None).unwrap().slot_bytes(), 3_678_732_288);
+    assert!(plan(None, Some("6442450944")).is_err());
+    let open = plan(Some("open"), None).unwrap();
+    assert_eq!(open.slot_bytes(), 2_544_058_368);
+    assert_eq!(open.check_budget(0).unwrap(), 6_441_952_256);
+    assert!(open.check_budget(3_897_893_888 + 498_689).is_err());
+    assert!(open.check_budget(usize::MAX).is_err());
+    assert!(plan(Some("open"), Some("6441952255")).is_err());
+    assert!(plan(Some("open"), Some("6441952256")).is_ok());
+    let csv = (0..24)
+        .map(|i| open.capacity(i).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(plan(Some(&csv), Some("6442450944")).unwrap(), open);
+    for bad in [
+        csv[3..].to_string(),
+        format!("{csv},8"),
+        format!("7,{}", &csv[3..]),
+        format!("129,{}", &csv[3..]),
+    ] {
+        assert!(CapacityPlan::parse(base, Some(&bad), None).is_err());
+    }
 }

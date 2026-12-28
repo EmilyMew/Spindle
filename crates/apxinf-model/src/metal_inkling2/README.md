@@ -25,6 +25,14 @@ outside this path. Use the example below for measurements.
   128 slots. The default reserves 3,678,732,288 logical bytes for expert planes.
   The fixed text tensors occupy 3,218,914,464 file bytes. Their sum is about
   6.42 GiB. The loader skips 636,512,256 file bytes of vision tensors.
+* Set `APXINF_INKLING2_LAYER_SLOTS=open` for the experimental 518-slot layout
+  (2,544,058,368 bytes), or provide 24 comma-separated counts in physical
+  order, each 8 through 128. This overrides the three groups.
+  `APXINF_INKLING2_BUDGET_BYTES` optionally bounds the expert planes plus
+  the larger of a 3,897,893,888-byte research reserve and fixed tensor bytes
+  after sanitization. The named layout caps this at 6 GiB even if unset.
+  Header inspection uses the reserve. Loading checks again before allocating
+  planes. This logical charge is neither checkpoint size nor process memory.
 * Prefill reads distinct rows per visit into compact arrays. The route sort
   and inverse stay paired. A separate GatherQMM hint guards the middle-layer
   dispatch threshold when compaction changes the rows per expert.

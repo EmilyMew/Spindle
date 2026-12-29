@@ -7,6 +7,26 @@ mod mini_layout;
 use mini_layout::{compact_hint, seeds, Layout, Options, Seed};
 
 #[test]
+fn mlp_tail_is_opt_in_and_decode_only() {
+    use mini_layout::MlpTail;
+    use std::ffi::OsStr;
+
+    assert_eq!(MlpTail::parse(None).unwrap(), MlpTail::Eager);
+    for (name, mode) in [("eager", MlpTail::Eager), ("fused", MlpTail::Fused)] {
+        assert_eq!(MlpTail::parse(Some(OsStr::new(name))).unwrap(), mode);
+    }
+    for invalid in ["", "auto", "1", "Fused"] {
+        assert!(MlpTail::parse(Some(OsStr::new(invalid))).is_err());
+    }
+    assert!(!MlpTail::Eager.fuses(false, 1, 1));
+    assert!(MlpTail::Fused.fuses(false, 1, 1));
+    assert!(!MlpTail::Fused.fuses(true, 1, 1));
+    assert!(!MlpTail::Fused.fuses(true, 1, 32));
+    assert!(!MlpTail::Fused.fuses(false, 1, 2));
+    assert!(!MlpTail::Fused.fuses(false, 2, 1));
+}
+
+#[test]
 fn splice_plan_matches_direct_row_replacement() {
     use mini_layout::{splice_plan, Span};
     // Distinguish every resident and packed row, including the two edges.

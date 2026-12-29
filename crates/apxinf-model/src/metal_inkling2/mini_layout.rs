@@ -7,6 +7,34 @@ use std::{collections::HashMap, fs::File, io::Read, path::Path};
 
 pub const SHARD: &str = "model-00001-of-00001.safetensors";
 
+/// Post-MoE convolution and residual for Mini cached decode.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum MlpTail {
+    Eager,
+    Fused,
+}
+
+impl MlpTail {
+    pub(super) fn parse(name: Option<&std::ffi::OsStr>) -> Result<Self> {
+        match name {
+            None => Ok(Self::Eager),
+            Some(v) if v == "eager" => Ok(Self::Eager),
+            Some(v) if v == "fused" => Ok(Self::Fused),
+            _ => Err(Error::Contract(
+                "expected APXINF_INKLING2_MLP_TAIL=eager or fused",
+            )),
+        }
+    }
+
+    pub(super) fn from_env() -> Result<Self> {
+        Self::parse(std::env::var_os("APXINF_INKLING2_MLP_TAIL").as_deref())
+    }
+
+    pub(super) fn fuses(self, prefill: bool, batch: usize, length: usize) -> bool {
+        self == Self::Fused && !prefill && batch == 1 && length == 1
+    }
+}
+
 /// Physical update of decode planes, independent of slot selection.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) enum FillMode {

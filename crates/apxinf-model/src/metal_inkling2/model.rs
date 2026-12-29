@@ -5,11 +5,16 @@
 //! compiled single-token decode (`_step_pre` / eager `attend` / `_step_post`),
 //! bit-exact multi-row MTP verify (`_xstep_pre` / `verify_attention_exact` / `_xstep_post`,
 //! split submit every 4 visits, certified q8/g64 `screen_argmax`), and `LlmTrait`.
+//!
+//! For `mini-cached`, set `APXINF_INKLING2_MLP_TAIL=fused` before loading to
+//! fuse the post-MoE convolution and residual during single-token decode.
+//! The default is `eager`. Both modes support host and device token feedback.
 
 use super::{
     cache::{ConvSlotState, ModelCache, SwaKvSnapshot, VisitCache},
     config::Config,
     draft::{DSparkDraft, DraftSampling, DraftState},
+    mini_layout::MlpTail,
     ngram::ngram_copy_proposal,
     weights::{AttnLayoutWeights, Inkling2Weights, LayerExperts, LayerWeights},
     Variant,
@@ -336,8 +341,11 @@ pub struct BenchmarkRun {
 pub struct MetalInkling2 {
     #[cfg(test)]
     parity_routes: RefCell<Option<Vec<u32>>>,
+    #[cfg(test)]
+    fused_tail_visits: std::cell::Cell<usize>,
     config: Config,
     variant: Variant,
+    mini_mlp_tail: MlpTail,
     backend: MlxBackend,
     weights: Rc<Inkling2Weights>,
     consts: Rc<SharedConstants>,
@@ -1271,6 +1279,11 @@ impl MetalInkling2 {
         }
         let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let variant = Variant::resolve(&config, variant_opt)?;
+        let mini_mlp_tail = if variant == Variant::MiniCached {
+            MlpTail::from_env()?
+        } else {
+            MlpTail::Eager
+        };
         let streamed = matches!(variant, Variant::Oq4eStream | Variant::MiniCached);
         let stream = backend.stream().clone();
         let parse_qbits = |var: &str| -> Option<i32> {
@@ -1411,8 +1424,11 @@ impl MetalInkling2 {
         let mut model = Self {
             #[cfg(test)]
             parity_routes: RefCell::new(None),
+            #[cfg(test)]
+            fused_tail_visits: std::cell::Cell::new(0),
             config,
             variant,
+            mini_mlp_tail,
             backend,
             weights,
             consts,
@@ -2513,17 +2529,52 @@ impl MetalInkling2 {
         };
         let m = m_flat.reshape(&[b, length, hidden])?;
 
-        let (m_c, s3_next) = if pf && b == 1 && length >= keep {
-            self.kernels
-                .glue
-                .prefill_static_conv(&m, &layer.mlp_conv, &s3, layer.conv_scale)?
+        // A one-token prompt is still prefill. Both token sources share this
+        // tail and the same history copy and stream submission below.
+        let (out_h, s3_next) = if self.mini_mlp_tail.fuses(prefill, b, length) {
+            if keep != 3
+                || dtype != MlxDType::BF16
+                || m.dtype() != dtype
+                || layer.mlp_conv.shape() != &[hidden, 4]
+                || layer.mlp_conv.dtype() != dtype
+                || residual.shape() != &[1, 1, hidden]
+                || residual.dtype() != MlxDType::F32
+                || s3.shape() != &[1, 3, hidden]
+                || s3.dtype() != MlxDType::F32
+            {
+                return Err(Error::Contract("unexpected Mini fused MLP tail layout"));
+            }
+            let rows = visit_cache.conv[3].as_rows(stream, hidden)?;
+            #[cfg(test)]
+            self.fused_tail_visits.set(self.fused_tail_visits.get() + 1);
+            self.kernels.glue.conv_fused_ex(
+                &m,
+                &layer.mlp_conv,
+                &rows,
+                layer.conv_scale,
+                None,
+                0,
+                ConvFusedEpilogue::ResidualOut {
+                    res: &residual,
+                    out_dtype: dtype,
+                },
+                0,
+                false,
+            )?
         } else {
-            static_conv_eager(&m, &layer.mlp_conv, &s3, layer.conv_scale)?
-        };
-        let out_h = if pf {
-            self.kernels.glue.prefill_residual_out(&residual, &m_c, dtype)?
-        } else {
-            residual.add(&m_c.cast(MlxDType::F32)?)?.cast(dtype)?
+            let (m_c, s3_next) = if pf && b == 1 && length >= keep {
+                self.kernels
+                    .glue
+                    .prefill_static_conv(&m, &layer.mlp_conv, &s3, layer.conv_scale)?
+            } else {
+                static_conv_eager(&m, &layer.mlp_conv, &s3, layer.conv_scale)?
+            };
+            let out_h = if pf {
+                self.kernels.glue.prefill_residual_out(&residual, &m_c, dtype)?
+            } else {
+                residual.add(&m_c.cast(MlxDType::F32)?)?.cast(dtype)?
+            };
+            (out_h, s3_next)
         };
 
         let next_states = [ks_next, vs_next, s2_next, s3_next];

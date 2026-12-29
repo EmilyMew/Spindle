@@ -45,6 +45,7 @@ pub(super) fn validate(c: &Config) -> Result<()> {
 
 pub fn inspect_mini_cached(dir: &Path) -> Result<MiniInfo> {
     FillMode::from_env()?;
+    mini_layout::MlpTail::from_env()?;
     let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
     validate(&config)?;
     Ok(Layout::scan(dir, Options::from_env()?)?.info)

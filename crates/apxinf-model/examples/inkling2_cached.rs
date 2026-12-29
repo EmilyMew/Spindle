@@ -1,4 +1,9 @@
 //! Header inspection or one short plain-text greedy request on original Mini Base.
+//!
+//! The shared driver reserves KV for the prompt and output limit. It reads a
+//! checked ID for publication and keeps the device ID for the next requested
+//! step. EOS and the output limit leave the last published token unconsumed.
+//! Set `APXINF_MLX_SYNC_DECODE=1` to use synchronous host inputs instead.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn main() {
     eprintln!("inkling2_cached requires Apple Silicon");
@@ -37,27 +42,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let backend = MlxBackend::new(0)?;
     reset_peak_memory()?;
-    let mut model =
-        MetalInkling2::load(dir, Device::Metal(0), backend.clone(), Some("mini-cached"))?;
-    let mut output = Vec::new();
-    let start = Instant::now();
-    model.prewarm_decode(ids.len(), MAX_NEW_TOKENS);
-    let logits = model.prefill(LlmInput::text(&ids))?;
-    let mut id = backend.array(&logits)?.argmax(1)?.to_u32_scalar()?;
-    let ttft = start.elapsed();
-    output.push(id);
+    let mut model = MetalInkling2::load(dir, Device::Metal(0), backend, Some("mini-cached"))?;
+    let eos = model.config().eos_token_id;
+    let mut ttft = None;
     let mut first_interval = None;
-    // Prefill already produced the first token.
-    for step in 0..(MAX_NEW_TOKENS - 1) {
-        if id == model.config().eos_token_id {
-            break;
-        }
-        let logits = model.forward(&[id], (ids.len() + step) as u32)?;
-        id = backend.array(&logits)?.argmax(1)?.to_u32_scalar()?;
-        first_interval.get_or_insert_with(|| start.elapsed() - ttft);
-        output.push(id);
-    }
-    let total = start.elapsed();
+    let mut total = std::time::Duration::ZERO;
+    // The shared driver plans KV before prefill. Time publication through the
+    // last token, excluding the subsequent stream drain and detokenization.
+    let start = Instant::now();
+    let (output, _) = model.generate_streaming(
+        LlmInput::text(&ids),
+        MAX_NEW_TOKENS,
+        |_| {
+            total = start.elapsed();
+            match ttft {
+                None => ttft = Some(total),
+                Some(first) => {
+                    first_interval.get_or_insert(total - first);
+                }
+            }
+        },
+        Some(eos),
+    )?;
+    let ttft = ttft.ok_or("expected at least one generated token")?;
     println!("prompt={} output={output:?}", ids.len());
     println!(
         "ttft={ttft:?} first_decode={first_interval:?} decode={:?} total={total:?}",

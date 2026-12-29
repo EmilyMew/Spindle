@@ -27,9 +27,10 @@ struct PendingToken {
 }
 
 impl PendingToken {
-    fn new(logits: &Array) -> Result<Self> {
+    fn submit(slot: &mut Option<Self>, logits: &Array, stream: &Stream) -> Result<()> {
         let (feed, checked) = greedy_token_arrays(logits)?;
-        Ok(Self { feed, checked })
+        let pending = slot.insert(Self { feed, checked });
+        stream.async_eval(std::slice::from_ref(&pending.checked))
     }
 
     fn read(&self) -> Result<GeneratedToken> {
@@ -49,10 +50,20 @@ impl PendingToken {
     }
 }
 
+enum Schedule {
+    Lookahead {
+        successor: Option<PendingToken>,
+    },
+    OnDemand {
+        vocab_size: usize,
+        feed: Option<Array>,
+    },
+}
+
 pub(crate) struct GreedySequence<'a, M: DeviceDecode> {
     model: &'a mut M,
     current: Option<PendingToken>,
-    successor: Option<PendingToken>,
+    schedule: Schedule,
     prompt_end: usize,
     failed: bool,
     finished: bool,
@@ -60,38 +71,72 @@ pub(crate) struct GreedySequence<'a, M: DeviceDecode> {
 
 impl<'a, M: DeviceDecode> GreedySequence<'a, M> {
     pub(crate) fn new(model: &'a mut M, first: Array, prompt_end: u32) -> Result<Self> {
+        let schedule = Schedule::Lookahead { successor: None };
+        Self::start(model, first, prompt_end, schedule)
+    }
+
+    fn start(model: &'a mut M, first: Array, prompt_end: u32, schedule: Schedule) -> Result<Self> {
         let mut sequence = Self {
             model,
             current: None,
-            successor: None,
+            schedule,
             prompt_end: prompt_end as usize,
             failed: false,
             finished: false,
         };
-        sequence.current = Some(PendingToken::new(&first)?);
-        sequence.model.stream().async_eval(&[sequence
-            .current
-            .as_ref()
-            .unwrap()
-            .checked
-            .clone()])?;
+        PendingToken::submit(&mut sequence.current, &first, sequence.model.stream())?;
         Ok(sequence)
     }
 
-    fn advance(&mut self, lookahead: bool) -> Result<GeneratedToken> {
-        let current = self
-            .current
-            .as_ref()
-            .ok_or(Error::Contract("token sequence exhausted"))?;
-        if lookahead {
-            let logits = self.model.decode(&current.feed)?;
-            self.successor = Some(PendingToken::new(&logits)?);
-            let outputs = [self.successor.as_ref().unwrap().checked.clone()];
-            self.model.stream().async_eval(&outputs)?;
+    /// Keep the device ID until the driver requests another token. A stop at
+    /// the publication boundary must not advance KV or touch the expert cache.
+    pub(crate) fn on_demand(
+        model: &'a mut M,
+        first: Array,
+        prompt_end: u32,
+        vocab_size: usize,
+    ) -> Result<Self> {
+        let schedule = Schedule::OnDemand {
+            vocab_size,
+            feed: None,
+        };
+        Self::start(model, first, prompt_end, schedule)
+    }
+
+    fn advance(&mut self, more: bool) -> Result<GeneratedToken> {
+        match &mut self.schedule {
+            Schedule::Lookahead { successor } => {
+                let current = self
+                    .current
+                    .as_ref()
+                    .ok_or(Error::Contract("token sequence exhausted"))?;
+                if more {
+                    let logits = self.model.decode(&current.feed)?;
+                    PendingToken::submit(successor, &logits, self.model.stream())?;
+                }
+                let token = current.read()?;
+                self.current = successor.take();
+                Ok(token)
+            }
+            Schedule::OnDemand { vocab_size, feed } => {
+                if let Some(previous) = feed.take() {
+                    let logits = self.model.decode(&previous)?;
+                    PendingToken::submit(&mut self.current, &logits, self.model.stream())?;
+                }
+                let current = self
+                    .current
+                    .take()
+                    .ok_or(Error::Contract("token sequence exhausted"))?;
+                let token = current.read()?;
+                if token.token_id as usize >= *vocab_size {
+                    return Err(Error::Contract("greedy token outside active vocabulary"));
+                }
+                if more {
+                    *feed = Some(current.feed);
+                }
+                Ok(token)
+            }
         }
-        let token = current.read()?;
-        self.current = self.successor.take();
-        Ok(token)
     }
 }
 
@@ -114,7 +159,7 @@ impl<M: DeviceDecode> TokenSequence for GreedySequence<'_, M> {
     }
 
     fn overlaps_callbacks(&self) -> bool {
-        true
+        matches!(self.schedule, Schedule::Lookahead { .. })
     }
 }
 
@@ -139,6 +184,7 @@ mod tests {
     struct Observed {
         position: usize,
         enqueues: Vec<(usize, usize)>,
+        inputs: Vec<(Array, usize)>,
         finishes: Vec<Option<usize>>,
         resets: usize,
     }
@@ -149,6 +195,7 @@ mod tests {
         prompt: usize,
         tokens: Vec<Option<u32>>,
         fail_decode: bool,
+        on_demand_vocab: Option<usize>,
     }
 
     impl Model {
@@ -165,12 +212,16 @@ mod tests {
         fn stream(&self) -> &Stream {
             &self.stream
         }
-        fn decode(&mut self, _token: &Array) -> Result<Array> {
+        fn decode(&mut self, token: &Array) -> Result<Array> {
             let position = self.observed.borrow().position;
-            self.observed
-                .borrow_mut()
-                .enqueues
-                .push((position, self.stream.counters().downloads_bytes));
+            let counters = self.stream.counters();
+            {
+                let mut state = self.observed.borrow_mut();
+                state.enqueues.push((position, counters.downloads_bytes));
+                if self.on_demand_vocab.is_some() {
+                    state.inputs.push((token.clone(), counters.uploads_bytes));
+                }
+            }
             if self.fail_decode {
                 return Err(Error::Other("injected decode failure".into()));
             }
@@ -186,6 +237,9 @@ mod tests {
             let mut observed = self.observed.borrow_mut();
             observed.finishes.push(position);
             if let Some(position) = position {
+                if self.on_demand_vocab.is_some() {
+                    assert_eq!(position, observed.position, "unexpected speculative step");
+                }
                 assert!(position <= observed.position && observed.position - position <= 1);
                 observed.position = position;
             }
@@ -222,11 +276,24 @@ mod tests {
             prompt_end: u32,
         ) -> Result<Box<dyn TokenSequence + 'a>> {
             let first = self.logits(0)?;
+            if let Some(vocab) = self.on_demand_vocab {
+                return Ok(Box::new(GreedySequence::on_demand(
+                    self, first, prompt_end, vocab,
+                )?));
+            }
             Ok(Box::new(GreedySequence::new(self, first, prompt_end)?))
         }
     }
 
     fn loaded(tokens: Vec<Option<u32>>, fail_decode: bool) -> (LoadedModel, Rc<RefCell<Observed>>) {
+        fixture(tokens, fail_decode, None)
+    }
+
+    fn fixture(
+        tokens: Vec<Option<u32>>,
+        fail_decode: bool,
+        on_demand_vocab: Option<usize>,
+    ) -> (LoadedModel, Rc<RefCell<Observed>>) {
         let observed = Rc::new(RefCell::new(Observed::default()));
         let model = Model {
             stream: Stream::cpu().unwrap(),
@@ -234,8 +301,107 @@ mod tests {
             prompt: 0,
             tokens,
             fail_decode,
+            on_demand_vocab,
         };
         (LoadedModel::text(Box::new(model)), observed)
+    }
+
+    #[test]
+    fn on_demand_reuses_device_ids_only_after_publication() {
+        let (mut model, observed) = fixture(vec![Some(2), Some(3), Some(1)], false, Some(4));
+        let mut published = vec![];
+        let output = model
+            .generate_streaming_with_options(
+                LlmInput::text(&[0, 1]),
+                &GenerationOptions::greedy(3, None),
+                |token| {
+                    assert_eq!(observed.borrow().enqueues.len(), published.len());
+                    published.push(token.token_id);
+                },
+            )
+            .unwrap();
+        assert_eq!(published, vec![2, 3, 1]);
+        assert_eq!(output.token_ids(), published);
+        let state = observed.borrow();
+        assert_eq!(state.enqueues, vec![(2, 4), (3, 8)]);
+        assert_eq!(state.finishes, vec![Some(4)]);
+        // Read the retained inputs only after generation. Each selection uploads
+        // four fixture logits and one invalid-ID marker, with no ID re-upload.
+        let inputs: Vec<_> = state
+            .inputs
+            .iter()
+            .map(|(id, bytes)| (id.to_u32_scalar().unwrap(), *bytes))
+            .collect();
+        assert_eq!(inputs, vec![(2, 20), (3, 40)]);
+    }
+
+    #[test]
+    fn on_demand_stops_without_decoding_the_last_publication() {
+        for (limit, eos, cancel_after, expected) in [
+            (1, None, 0, vec![2]),
+            (8, Some(2), 0, vec![2]),
+            (8, Some(3), 0, vec![2, 3]),
+            (8, None, 1, vec![2]),
+            (8, None, 2, vec![2, 3]),
+        ] {
+            let (mut model, observed) = fixture(vec![Some(2), Some(3), None], false, Some(4));
+            let cancel = GenerationCancellation::default();
+            let mut published = vec![];
+            let output = model
+                .generate_streaming_cancellable(
+                    LlmInput::text(&[0, 1]),
+                    &GenerationOptions::greedy(limit, eos),
+                    &cancel,
+                    |token| {
+                        published.push(token.token_id);
+                        if published.len() == cancel_after {
+                            cancel.cancel();
+                        }
+                    },
+                )
+                .unwrap();
+            assert_eq!(published, expected);
+            assert_eq!(output.token_ids(), expected);
+            let state = observed.borrow();
+            assert_eq!(state.enqueues.len(), expected.len() - 1);
+            assert_eq!(state.finishes, vec![Some(2 + expected.len() - 1)]);
+        }
+    }
+
+    #[test]
+    fn on_demand_errors_preserve_the_published_prefix_and_invalidate() {
+        for (tokens, fail_decode, prefix, message) in [
+            (vec![None], false, vec![], "all token logits are invalid"),
+            (
+                vec![Some(2), None],
+                false,
+                vec![2],
+                "all token logits are invalid",
+            ),
+            (
+                vec![Some(2), Some(3)],
+                false,
+                vec![2],
+                "outside active vocabulary",
+            ),
+            (vec![Some(2)], true, vec![2], "injected decode failure"),
+        ] {
+            let (mut model, observed) = fixture(tokens, fail_decode, Some(3));
+            let mut published = vec![];
+            let error = model
+                .generate_streaming_with_options(
+                    LlmInput::text(&[0, 1]),
+                    &GenerationOptions::greedy(4, None),
+                    |token| published.push(token.token_id),
+                )
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(message));
+            assert_eq!(published, prefix);
+            let state = observed.borrow();
+            assert_eq!(state.enqueues.len(), prefix.len());
+            assert_eq!(state.finishes, vec![None]);
+        }
     }
 
     #[test]

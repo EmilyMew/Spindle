@@ -4261,6 +4261,11 @@ impl DeviceDecode for MetalInkling2 {
     }
 
     fn decode(&mut self, token: &Array) -> Result<Array> {
+        if self.variant == Variant::MiniCached
+            && (token.shape() != [1] || token.dtype() != MlxDType::U32)
+        {
+            return Err(Error::Contract("mini-cached needs a single U32 device ID"));
+        }
         let tok_2d = token.reshape(&[1, 1])?;
         let (hidden, _) = self.forward_backbone(&tok_2d, &[], false)?;
         let logits = self.logits_from_hidden(&hidden, false)?;
@@ -4268,9 +4273,22 @@ impl DeviceDecode for MetalInkling2 {
     }
 
     fn finish_decode(&mut self, outcome: DecodeFinish) -> Result<()> {
-        self.backend.stream().synchronize()?;
-        if let DecodeFinish::Invalidated = outcome {
-            self.reset();
+        if let Err(error) = self.backend.stream().synchronize() {
+            if self.variant == Variant::MiniCached {
+                self.reset();
+            }
+            return Err(error);
+        }
+        match outcome {
+            DecodeFinish::Invalidated => self.reset(),
+            // Trimming KV cannot undo expert replacement or convolution state.
+            DecodeFinish::PublishedPosition(end) if self.variant == Variant::MiniCached => {
+                if self.cache.visits.iter().any(|v| v.kv.offset != end) {
+                    self.reset();
+                    return Err(Error::Contract("mini-cached publication position mismatch"));
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -4786,6 +4804,20 @@ impl LlmTrait for MetalInkling2 {
         let mtp_ready = self.mtp_enabled && self.draft.is_some() && self.draft_state.is_some();
         if mlx_decode::enabled(params) {
             if let Some(first_arr) = self.last_prefill_logits.take() {
+                if self.variant == Variant::MiniCached {
+                    let end = prompt_end as usize;
+                    if self.cache.visits.iter().any(|v| v.kv.offset != end) {
+                        self.finish_decode(DecodeFinish::Invalidated)?;
+                        return Err(Error::Contract("mini-cached prefill position mismatch"));
+                    }
+                    if trace {
+                        eprintln!("inkling2 decode trace: sequence=greedy-on-demand");
+                    }
+                    let vocab = self.config.unpadded_vocab_size();
+                    return Ok(Box::new(GreedySequence::on_demand(
+                        self, first_arr, prompt_end, vocab,
+                    )?));
+                }
                 if mtp_ready {
                     if trace {
                         eprintln!(

@@ -318,3 +318,102 @@ fn streaming_parity(
     }
     Ok(())
 }
+
+/// Compare a cold archive write, a partial fork, both warm hits and a page-aligned prompt
+/// with fresh whole-prompt computation. The temporary store is isolated from the user cache.
+#[test]
+#[ignore = "requires Apple Silicon, original INKLING2_BASE_DIR and cold/304"]
+fn mini_cached_archive_parity() -> Result<()> {
+    use super::super::mini_archive::Store;
+    let dir = std::path::PathBuf::from(std::env::var_os("INKLING2_BASE_DIR").unwrap());
+    let backend = MlxBackend::new(0)?;
+    let mut model =
+        MetalInkling2::load(&dir, Device::Metal(0), backend.clone(), Some("mini-cached"))?;
+    let root = tempfile::tempdir()?;
+    let a: Vec<u32> = (1..=257).collect();
+    let mut b: Vec<u32> = (1..=265).collect();
+    b[128] = 902;
+    let page_aligned = &a[..256];
+    // Fresh reference runs do not access the archive. Check the last projection,
+    // every decoded distribution and valid KV/conv state after each step.
+    let mut run = |ids: &[u32], expected: Option<(usize, usize)>| -> Result<([u8; 32], Vec<u32>)> {
+        model.mini_archive = match expected {
+            None => None,
+            Some(_) => Some(Store::new(root.path().join("prefix"), [1; 32], 1 << 30)?),
+        };
+        model.reset();
+        model.prewarm_decode(ids.len(), 4);
+        *model.parity_routes.borrow_mut() = Some(Vec::new());
+        let mut result = model.prefill(LlmInput::text(ids))?;
+        let status = model.mini_prefix_status();
+        let (reuse, stored) = expected.unwrap_or_default();
+        assert_eq!(
+            status,
+            MiniPrefixStatus {
+                enabled: expected.is_some(),
+                reused_tokens: reuse,
+                stored_pages: stored,
+                ..Default::default()
+            }
+        );
+        assert_eq!(model.last_reused_prompt_tokens(), reuse);
+        let mut hash = Sha256::new();
+        let mut observed = Vec::new();
+        for step in 0..4 {
+            let end = ids.len() + step;
+            let logits = backend.array(&result)?;
+            hash.update(logits.to_bytes()?);
+            let next = logits.argmax(1)?.to_u32_scalar()?;
+            for visit in &model.cache.visits {
+                assert_eq!((visit.kv.offset, visit.kv.buf_len), (end, end));
+                for plane in [&visit.kv.keys, &visit.kv.values] {
+                    hash.update(
+                        plane
+                            .as_ref()
+                            .unwrap()
+                            .slice_axis(2, 0, end)?
+                            .contiguous()?
+                            .to_bytes()?,
+                    );
+                }
+                for (slot, width) in visit.conv.iter().zip([1024, 1024, 2304, 2304]) {
+                    hash.update(
+                        slot.as_array(model.stream(), 3, width)?
+                            .contiguous()?
+                            .to_bytes()?,
+                    );
+                }
+            }
+            let routes = std::mem::take(model.parity_routes.borrow_mut().as_mut().unwrap());
+            let rows = if step == 0 { ids.len() - reuse } else { 1 };
+            assert_eq!(routes.len(), 48 * rows * 8);
+            observed.extend(routes);
+            if step < 3 {
+                result = model.forward(&[next], end as u32)?;
+            }
+        }
+        Ok((hash.finalize().into(), observed))
+    };
+    let baseline_a = run(&a, None)?;
+    let baseline_b = run(&b, None)?;
+    let aligned = run(page_aligned, None)?;
+    for (prompt, reference, reuse, writes) in [
+        (a.as_slice(), &baseline_a, 0usize, 2),
+        (b.as_slice(), &baseline_b, 128, 1),
+        (b.as_slice(), &baseline_b, 256, 0),
+        (a.as_slice(), &baseline_a, 256, 0),
+        (page_aligned, &aligned, 0, 1),
+        (page_aligned, &aligned, 128, 0),
+    ] {
+        let (actual, routes) = run(prompt, Some((reuse, writes)))?;
+        assert_eq!(actual, reference.0, "prompt={} reuse={reuse}", prompt.len());
+        let mut expected = Vec::new();
+        let prefill = 48 * prompt.len() * 8;
+        for visit in reference.1[..prefill].chunks_exact(prompt.len() * 8) {
+            expected.extend_from_slice(&visit[reuse * 8..]);
+        }
+        expected.extend_from_slice(&reference.1[prefill..]);
+        assert_eq!(routes, expected);
+    }
+    Ok(())
+}

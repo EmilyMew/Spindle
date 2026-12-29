@@ -44,6 +44,7 @@ pub(super) fn validate(c: &Config) -> Result<()> {
 }
 
 pub fn inspect_mini_cached(dir: &Path) -> Result<MiniInfo> {
+    super::mini_archive::settings_from_env()?;
     FillMode::from_env()?;
     mini_layout::SlidingKv::from_env()?;
     mini_layout::AttentionStart::from_env()?;
@@ -235,6 +236,10 @@ pub(super) fn load(
 type ProjectionPair = (ExpertProjWeight, ExpertProjWeight, Array);
 
 impl CachedExperts {
+    pub(super) fn supports_prefix_reuse(&self) -> bool {
+        self.seed == Seed::Cold && self.ranking == Ranking::Decayed
+    }
+
     pub(super) fn reset(&self) -> Result<()> {
         let mut bank = self.state.borrow_mut();
         bank.prompt.fill(0);

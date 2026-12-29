@@ -11,11 +11,15 @@ The default Mini path remains resident. This variant targets the original
 while open. Header inspection checks geometry, packed projections, global scales,
 fixed tensor schema and contiguous byte coverage. It does not verify payloads.
 
-Use one text request, one complete prefill (up to 2,048 tokens) and sequential
-one-token decode. The example accepts up to 128 input tokens and emits up to
+Use one text request at a time, prefill up to 2,048 tokens and decode one
+token at a time. The example defaults to 128 input tokens and emits up to
 25 greedy tokens. Leave dense, head and KV quantization overrides unset.
-Prefix reuse, batching, compiled blocks, vision and speculative decode are
-outside this path. Use the example below for measurements.
+Batching, compiled blocks, vision and speculative decode are outside this path.
+
+[Mini disk prefix reuse](MINI_PREFIX.md) is experimental and disabled by
+default. It saves full KV pages and convolution histories across requests
+and resumes from the longest compatible page chain. Its directory and
+capacity are independent of the resident prefix cache and expert banks.
 
 ### Model and cache
 
@@ -72,7 +76,7 @@ Run the portable policy and layout tests without an MLX SDK.
 
 ```sh
 cargo test --locked -p apxinf-loader --features expert-cache
-cargo test --locked -p apxinf-model --test inkling2_layout
+cargo test --locked -p apxinf-model --test inkling2_layout --test inkling2_prefix
 ```
 
 For device checks use the pinned MLX 0.32.4 C++ SDK and original checkpoint.

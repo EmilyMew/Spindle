@@ -10,6 +10,7 @@ pub mod config;
 pub mod draft;
 mod expert_store;
 mod header;
+mod mini_archive;
 mod mini_cached;
 mod mini_layout;
 pub use expert_store::{inspect_streaming, StreamingInfo};
@@ -22,7 +23,7 @@ mod ngram;
 pub mod weights;
 
 pub use config::{Config, MAX_CONTEXT};
-pub use model::{BatchRequestState, BenchmarkRun, MetalInkling2, MtpCycleStats, MtpStats};
+pub use model::{BatchRequestState, BenchmarkRun, MetalInkling2, MiniPrefixStatus, MtpCycleStats, MtpStats};
 
 use crate::{LoadOptions, LoadedModel};
 use apxinf_core::{Backend, Device, Error, Result};

@@ -111,6 +111,10 @@ mlx-dspark is an independent MLX port of DeepSeek/DeepSpec's DSpark inference
 algorithm. DSpark architecture/training belongs to DeepSpec's authors.
 Official model weights are separate Apache-2.0 artifacts and are not bundled.
 
+The Mini Base disk archive implements the HKVR v1 radix record and key
+format from HorizonKV (https://github.com/ashhart/HKV).
+Copyright (c) 2026 Ash Hart. MIT License.
+
 The following MIT terms apply to these adapted portions:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

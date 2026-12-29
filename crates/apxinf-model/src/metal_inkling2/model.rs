@@ -51,6 +51,10 @@ use std::{
     time::Instant,
 };
 
+#[path = "mini_prefix.rs"]
+mod mini_prefix;
+pub use mini_prefix::MiniPrefixStatus;
+
 const PREFILL_STEP: usize = 2048;
 const COMPILED_MAX_TOKENS: usize = 16;
 const VERIFY_MAX_ROWS: usize = 16;
@@ -405,6 +409,8 @@ pub struct MetalInkling2 {
     cache_generation: usize,
     /// Tokens served from the KV prefix cache in the most recent prefill.
     last_prefix_reuse: usize,
+    mini_archive: Option<super::mini_archive::Store>,
+    mini_prefix_status: mini_prefix::MiniPrefixStatus,
 }
 
 fn log_tau(
@@ -1504,7 +1510,14 @@ impl MetalInkling2 {
             .filter(|&n| n >= 1)
             .map_or(max_draft_depth, |n| n.min(max_draft_depth));
 
+        let mini_archive = if variant == Variant::MiniCached {
+            mini_prefix::configured_store(dir, &stream)?
+        } else {
+            None
+        };
         let mut model = Self {
+            mini_archive,
+            mini_prefix_status: Default::default(),
             #[cfg(test)]
             parity_routes: RefCell::new(None),
             #[cfg(test)]
@@ -2011,6 +2024,8 @@ impl MetalInkling2 {
     fn run_layer_eager(
         &self,
         prefill: bool,
+        real: usize,
+        prefix: Option<&mut mini_prefix::Capture>,
         loop_pass: usize,
         layer: &LayerWeights,
         h: &Array,
@@ -2024,6 +2039,14 @@ impl MetalInkling2 {
         let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
         let keep = layer.conv_k - 1;
         let pf = length > COMPILED_MAX_TOKENS;
+        let short = real != length;
+        let start = visit_cache.kv.offset;
+        if short && !(prefill && pf && b == 1 && keep == 3 && !visit_cache.kv.quant_q8
+            && dtype == MlxDType::BF16 && hidden == 2304 && layer.top_k == 8
+            && layer.n_kv == 8 && layer.head_dim == 128 && prefix.is_some())
+        {
+            return Err(Error::Contract("Mini prefix suffix geometry"));
+        }
 
         let s0 = visit_cache.conv[0].as_array(stream, keep, layer.dkv)?;
         let s1 = visit_cache.conv[1].as_array(stream, keep, layer.dkv)?;
@@ -2233,7 +2256,7 @@ impl MetalInkling2 {
         }
 
         // Projections + short convs.
-        let (q, k, v, r, gate, sink, ks_next, vs_next) = match &layer.attn_layout {
+        let (q, k, v, r, gate, sink, ks_next, vs_next, raw_inputs) = match &layer.attn_layout {
             AttnLayoutWeights::Sliding {
                 in_proj,
                 split_qkv,
@@ -2306,7 +2329,8 @@ impl MetalInkling2 {
                 if split {
                     self.split_kv_visits.set(self.split_kv_visits.get() + 1);
                 }
-                (q, k, v, r, gate, sink, ks_n, vs_n)
+                let raw = prefix.is_some().then_some((k_raw, v_raw));
+                (q, k, v, r, gate, sink, ks_n, vs_n, raw)
             }
             AttnLayoutWeights::Full {
                 q_proj,
@@ -2352,7 +2376,8 @@ impl MetalInkling2 {
                 } else {
                     dynamic_conv_eager(&v_x, &v_dyn, v_static, &s1, layer.n_kv, layer.dconv_scale)?
                 };
-                (q, k, v, r, gate, sink, ks_n, vs_n)
+                let raw = prefix.is_some().then_some((k_x, v_x));
+                (q, k, v, r, gate, sink, ks_n, vs_n, raw)
             }
         };
 
@@ -2407,26 +2432,35 @@ impl MetalInkling2 {
             let dk = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, kt.dtype())?;
             let dv = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, vt.dtype())?;
             (dk, dv)
+        } else if short {
+            // Padded work rows never enter the KV cache or the position cursor.
+            let kk = k_c.slice_axis(1, 0, real)?.transpose(&[0, 2, 1, 3])?;
+            let vv = v_n.slice_axis(1, 0, real)?.transpose(&[0, 2, 1, 3])?;
+            visit_cache.kv.update_and_fetch(&kk, &vv)?
         } else {
             visit_cache
                 .kv
                 .update_and_fetch(&k_c.transpose(&[0, 2, 1, 3])?, &v_n.transpose(&[0, 2, 1, 3])?)?
         };
-        let attn_out = self.kernels.banded.banded_sink_attention(
-            &q_c.transpose(&[0, 2, 1, 3])?,
-            &keys,
-            &values,
-            &rel,
-            &sink,
-            layer.attn_scale,
-            layer.window,
-        )?;
+        let attn_out = if short {
+            // Preserve prefill attention even for a one-token suffix.
+            self.prefix_attention(
+                start, real, layer, &q_c, &keys, &values, &rel, &sink,
+            )?
+        } else {
+            self.kernels.banded.banded_sink_attention(
+                &q_c.transpose(&[0, 2, 1, 3])?, &keys, &values, &rel,
+                &sink, layer.attn_scale, layer.window,
+            )?
+        };
 
         if layer.is_boundary {
             blocks.push(h_n);
         }
 
-        let gated = if pf {
+        let gated = if short {
+            self.kernels.glue.prefill_gate_out(&attn_out, &gate.slice_axis(1, 0, real)?)?
+        } else if pf {
             self.kernels.glue.prefill_gate_out(&attn_out, &gate)?
         } else {
             let flat = attn_out
@@ -2436,7 +2470,13 @@ impl MetalInkling2 {
                 .mul(&gate.cast(MlxDType::F32)?.sigmoid()?)?
                 .cast(gate.dtype())?
         };
-        let a = layer.o_proj.apply(&gated)?;
+        let projection_rows = prefix.as_ref().map_or(length, |p| p.projection_rows);
+        let a = if short {
+            let input = mini_prefix::pad_rows(&gated, 1, projection_rows, stream)?;
+            layer.o_proj.apply(&input)?.slice_axis(1, 0, length)?.contiguous()?
+        } else {
+            layer.o_proj.apply(&gated)?
+        };
 
         // A short prompt, including a single token, still takes the prefill path.
         let (residual, r_n, s2_next) = if self.mini_attn_start.fuses(prefill, b, length) {
@@ -2534,7 +2574,14 @@ impl MetalInkling2 {
         // MoE (sorted when rows * top_k >= 64).
         let flat = xm.reshape(&[b * length, hidden])?;
         let rwt = layer.router_weight.transpose(&[1, 0])?;
-        let router_logits = flat.cast(MlxDType::F32)?.matmul(&rwt)?;
+        let flat = if short { flat.slice_axis(0, 0, real)? } else { flat };
+        let router_logits = if short {
+            // Independently pad the router operand. Route and fetch real rows only.
+            let input = mini_prefix::pad_rows(&flat, 0, projection_rows, stream)?;
+            input.cast(MlxDType::F32)?.matmul(&rwt)?.slice_axis(0, 0, real)?.contiguous()?
+        } else {
+            flat.cast(MlxDType::F32)?.matmul(&rwt)?
+        };
         let (inds, weights) = self.kernels.moe.route_topk(
             &router_logits,
             &layer.router_bias,
@@ -2558,6 +2605,11 @@ impl MetalInkling2 {
                 active = experts.gather(stream, &inds)?;
                 (&active.0, &active.1, active.2)
             }
+        };
+        let (flat, inds, weights) = if short {
+            mini_prefix::pad_local_experts(stream, flat, inds, weights, length)?
+        } else {
+            (flat, inds, weights)
         };
         let do_sort = inds.numel() >= 64;
         let (xe, idx, inv) = if do_sort {
@@ -2680,7 +2732,20 @@ impl MetalInkling2 {
             (out_h, s3_next)
         };
 
-        let next_states = [ks_next, vs_next, s2_next, s3_next];
+        let mut next_states = [ks_next, vs_next, s2_next, s3_next];
+        if let (Some(capture), Some((raw_k, raw_v))) = (prefix, raw_inputs) {
+            let signals = [&raw_k, &raw_v, &a, &m];
+            capture.record(stream, signals, real)?;
+            if short {
+                // For a suffix shorter than the convolution history retain the
+                // needed rows from the restored page, never the padded tail.
+                for (i, old) in [&s0, &s1, &s2, &s3].into_iter().enumerate() {
+                    let valid = signals[i].slice_axis(1, 0, real)?.cast(MlxDType::F32)?;
+                    next_states[i] = Array::concat(&[old, &valid], 1)?
+                        .slice_axis(1, real, real + keep)?.copy()?;
+                }
+            }
+        }
         for (slot, win) in next_states.into_iter().enumerate() {
             let wlen = win.shape()[1];
             let tail = if wlen > keep {
@@ -2717,13 +2782,30 @@ impl MetalInkling2 {
         exact_verify: bool,
         tree_alts: usize,
     ) -> Result<(Array, Vec<Array>)> {
+        self.backbone_impl(tokens, tap_visits, exact_verify, tree_alts, None)
+    }
+
+    fn backbone_impl(
+        &mut self,
+        tokens: &Array,
+        tap_visits: &[usize],
+        exact_verify: bool,
+        tree_alts: usize,
+        mut prefix: Option<&mut mini_prefix::Capture>,
+    ) -> Result<(Array, Vec<Array>)> {
         let mut h = self
             .weights
             .embed
             .embed(tokens)?
             .fast_rms_norm(&self.weights.embed_norm, self.config.text_config.rms_norm_eps)?;
+        let real = h.shape()[1];
+        if let Some(p) = prefix.as_ref() {
+            if p.work_rows > real {
+                h = mini_prefix::pad_rows(&h, 1, p.work_rows, self.stream())?;
+            }
+        }
         let length = h.shape()[1];
-        let prefill = self.cache.offset() == 0;
+        let prefill = self.cache.offset() == 0 || prefix.is_some();
         if self.variant == Variant::MiniCached {
             if !prefill && length != 1 {
                 return Err(Error::Contract("mini-cached expects one prefill followed by single-token decode"));
@@ -2825,7 +2907,8 @@ impl MetalInkling2 {
                 )
             } else {
                 self.run_layer_eager(
-                    prefill, loop_pass, &layer, &h, &mut blocks, &mut visit_cache, bank_ref, layer_tau,
+                    prefill, real, prefix.as_deref_mut(), loop_pass, &layer, &h,
+                    &mut blocks, &mut visit_cache, bank_ref, layer_tau,
                 )
             };
             self.cache.visits[visit] = visit_cache;
@@ -2857,6 +2940,11 @@ impl MetalInkling2 {
             .iter()
             .map(|id| captured.remove(id).unwrap())
             .collect();
+        let out = if real != length {
+            out.slice_axis(1, 0, real)?.contiguous()?
+        } else {
+            out
+        };
         Ok((out, taps_out))
     }
 
@@ -4745,20 +4833,24 @@ impl LlmTrait for MetalInkling2 {
         let stream = self.stream().clone();
 
         if self.variant == Variant::MiniCached {
-            // Seed from the whole prompt, including its final token. Prefix
-            // replay, chunked prompts and speculative decode are not supported.
+            // Disk reuse is opt-in and separate from the resident checkpoint cache.
             if n_prompt > PREFILL_STEP {
                 return Err(Error::Contract("mini-cached needs one prompt chunk"));
             }
             self.invalidate_cache();
             let reserve = self.planned_tokens.unwrap_or(n_prompt + 256).max(n_prompt + 1);
             self.cache.reserve_capacity(&stream, reserve, MlxDType::BF16)?;
-            let ids = Array::from_u32(&stream, &[1, n_prompt], token_ids)?;
-            let (hidden, _) = self.forward_backbone(&ids, &[], false)?;
-            let last = hidden.slice_axis(1, n_prompt - 1, n_prompt)?;
+            let mut prefix = self.begin_mini_prefix(token_ids)?;
+            let suffix = &token_ids[self.last_prefix_reuse..];
+            let ids = Array::from_u32(&stream, &[1, suffix.len()], suffix)?;
+            let (hidden, _) = self.backbone_impl(&ids, &[], false, 0, prefix.as_mut())?;
+            let last = hidden.slice_axis(1, suffix.len() - 1, suffix.len())?;
             let logits = self.logits_from_hidden(&last, false)?
                 .reshape(&[1, self.config.text_config.vocab_size])?;
             self.last_prefill_logits = Some(logits.clone());
+            if let Some(capture) = prefix {
+                self.finish_mini_prefix(capture)?;
+            }
             return self.backend.from_array(logits);
         }
 

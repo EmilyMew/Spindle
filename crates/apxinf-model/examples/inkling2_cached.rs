@@ -37,8 +37,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let ids = tokenizer.encode(&args[2])?;
-    if !(1..=128).contains(&ids.len()) {
-        return Err("expected 1..=128 prompt tokens".into());
+    let archive = std::env::var_os("APXINF_INKLING2_MINI_PREFIX_DIR").is_some();
+    let limit = if archive { 2048 } else { 128 };
+    if !(1..=limit).contains(&ids.len()) {
+        return Err(format!("expected 1..={limit} prompt tokens").into());
     }
     let backend = MlxBackend::new(0)?;
     reset_peak_memory()?;
@@ -66,6 +68,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let ttft = ttft.ok_or("expected at least one generated token")?;
     println!("prompt={} output={output:?}", ids.len());
+    if archive {
+        println!("prefix={:?}", model.mini_prefix_status());
+    }
     println!(
         "ttft={ttft:?} first_decode={first_interval:?} decode={:?} total={total:?}",
         total - ttft

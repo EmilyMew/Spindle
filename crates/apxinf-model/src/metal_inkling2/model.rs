@@ -9,13 +9,15 @@
 //! For `mini-cached`, set `APXINF_INKLING2_MLP_TAIL=fused` before loading to
 //! fuse the post-MoE convolution and residual during single-token decode.
 //! The fused kernel writes the three FP32 history rows for the next token directly.
-//! The default is `eager`. Both modes support host and device token feedback.
+//! Independently, `APXINF_INKLING2_ATTN_START=window` fuses the attention
+//! output convolution and residual start, retaining the four-row window.
+//! Both settings default to `eager` and support host and device token feedback.
 
 use super::{
     cache::{ConvSlotState, ModelCache, SwaKvSnapshot, VisitCache},
     config::Config,
     draft::{DSparkDraft, DraftSampling, DraftState},
-    mini_layout::MlpTail,
+    mini_layout::{AttentionStart, MlpTail},
     ngram::ngram_copy_proposal,
     weights::{AttnLayoutWeights, Inkling2Weights, LayerExperts, LayerWeights},
     Variant,
@@ -344,8 +346,11 @@ pub struct MetalInkling2 {
     parity_routes: RefCell<Option<Vec<u32>>>,
     #[cfg(test)]
     fused_tail_visits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    attention_window_visits: std::cell::Cell<usize>,
     config: Config,
     variant: Variant,
+    mini_attn_start: AttentionStart,
     mini_mlp_tail: MlpTail,
     backend: MlxBackend,
     weights: Rc<Inkling2Weights>,
@@ -477,6 +482,47 @@ fn static_conv_eager(
         .add(&xf)?
         .mul(&s)?;
     Ok((out.cast(x.dtype())?, xp))
+}
+
+/// One cached Mini decode token. Return the FP32 residual and the full
+/// four-row window so the shared history update still owns the tail copy.
+fn mini_attention_window(
+    glue: &LoopGlueKernels,
+    a: &Array,
+    w: &Array,
+    state: &Array,
+    scale: f32,
+    h: &Array,
+    boundary: bool,
+) -> Result<(Array, Array)> {
+    let width = a.shape().last().copied().unwrap_or(0);
+    if width == 0
+        || a.shape() != &[1, 1, width]
+        || a.dtype() != MlxDType::BF16
+        || h.shape() != a.shape()
+        || h.dtype() != MlxDType::BF16
+        || w.shape() != &[width, 4]
+        || w.dtype() != MlxDType::BF16
+    {
+        return Err(Error::Contract("unexpected Mini attention window layout"));
+    }
+    if state.shape() != &[1, 3, width] || state.dtype() != MlxDType::F32 {
+        return Err(Error::Contract("unexpected Mini attention history layout"));
+    }
+    let rows = [
+        state.slice_axis(1, 0, 1)?,
+        state.slice_axis(1, 1, 2)?,
+        state.slice_axis(1, 2, 3)?,
+    ];
+    glue.conv_fused(
+        a,
+        w,
+        &rows,
+        scale,
+        None,
+        0,
+        ConvFusedEpilogue::ResidualStart { h, boundary },
+    )
 }
 
 fn dynamic_conv_eager(
@@ -1280,10 +1326,10 @@ impl MetalInkling2 {
         }
         let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let variant = Variant::resolve(&config, variant_opt)?;
-        let mini_mlp_tail = if variant == Variant::MiniCached {
-            MlpTail::from_env()?
+        let (mini_attn_start, mini_mlp_tail) = if variant == Variant::MiniCached {
+            (AttentionStart::from_env()?, MlpTail::from_env()?)
         } else {
-            MlpTail::Eager
+            (AttentionStart::Eager, MlpTail::Eager)
         };
         let streamed = matches!(variant, Variant::Oq4eStream | Variant::MiniCached);
         let stream = backend.stream().clone();
@@ -1427,8 +1473,11 @@ impl MetalInkling2 {
             parity_routes: RefCell::new(None),
             #[cfg(test)]
             fused_tail_visits: std::cell::Cell::new(0),
+            #[cfg(test)]
+            attention_window_visits: std::cell::Cell::new(0),
             config,
             variant,
+            mini_attn_start,
             mini_mlp_tail,
             backend,
             weights,
@@ -2346,25 +2395,47 @@ impl MetalInkling2 {
         };
         let a = layer.o_proj.apply(&gated)?;
 
-        let (a_c, s2_next) = if pf && b == 1 && length >= keep {
-            self.kernels
-                .glue
-                .prefill_static_conv(&a, &layer.attn_conv, &s2, layer.conv_scale)?
-        } else {
-            static_conv_eager(&a, &layer.attn_conv, &s2, layer.conv_scale)?
-        };
-        let (residual, r_n) = if pf {
-            self.kernels
-                .glue
-                .prefill_residual_rms(h, &a_c, layer.is_boundary, 1e-6)?
-        } else {
-            let res = if layer.is_boundary {
-                a_c.cast(MlxDType::F32)?
-            } else {
-                h.cast(MlxDType::F32)?.add(&a_c.cast(MlxDType::F32)?)?
-            };
+        // A short prompt, including a single token, still takes the prefill path.
+        let (residual, r_n, s2_next) = if self.mini_attn_start.fuses(prefill, b, length) {
+            let (res, window) = mini_attention_window(
+                &self.kernels.glue,
+                &a,
+                &layer.attn_conv,
+                &s2,
+                layer.conv_scale,
+                h,
+                layer.is_boundary,
+            )?;
+            #[cfg(test)]
+            self.attention_window_visits
+                .set(self.attention_window_visits.get() + 1);
             let rn = res.fast_rms_norm_unweighted(1e-6)?;
-            (res, rn)
+            (res, rn, window)
+        } else {
+            let (a_c, window) = if pf && b == 1 && length >= keep {
+                self.kernels.glue.prefill_static_conv(
+                    &a,
+                    &layer.attn_conv,
+                    &s2,
+                    layer.conv_scale,
+                )?
+            } else {
+                static_conv_eager(&a, &layer.attn_conv, &s2, layer.conv_scale)?
+            };
+            let (res, rn) = if pf {
+                self.kernels
+                    .glue
+                    .prefill_residual_rms(h, &a_c, layer.is_boundary, 1e-6)?
+            } else {
+                let res = if layer.is_boundary {
+                    a_c.cast(MlxDType::F32)?
+                } else {
+                    h.cast(MlxDType::F32)?.add(&a_c.cast(MlxDType::F32)?)?
+                };
+                let rn = res.fast_rms_norm_unweighted(1e-6)?;
+                (res, rn)
+            };
+            (res, rn, window)
         };
 
         let mut y = self

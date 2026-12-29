@@ -7,6 +7,34 @@ use std::{collections::HashMap, fs::File, io::Read, path::Path};
 
 pub const SHARD: &str = "model-00001-of-00001.safetensors";
 
+/// Attention output convolution and residual start for Mini cached decode.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum AttentionStart {
+    Eager,
+    FusedWindow,
+}
+
+impl AttentionStart {
+    pub(super) fn parse(name: Option<&std::ffi::OsStr>) -> Result<Self> {
+        match name {
+            None => Ok(Self::Eager),
+            Some(v) if v == "eager" => Ok(Self::Eager),
+            Some(v) if v == "window" => Ok(Self::FusedWindow),
+            _ => Err(Error::Contract(
+                "expected APXINF_INKLING2_ATTN_START=eager or window",
+            )),
+        }
+    }
+
+    pub(super) fn from_env() -> Result<Self> {
+        Self::parse(std::env::var_os("APXINF_INKLING2_ATTN_START").as_deref())
+    }
+
+    pub(super) fn fuses(self, prefill: bool, batch: usize, length: usize) -> bool {
+        self == Self::FusedWindow && !prefill && batch == 1 && length == 1
+    }
+}
+
 /// Post-MoE convolution and residual for Mini cached decode.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) enum MlpTail {

@@ -7,6 +7,30 @@ mod mini_layout;
 use mini_layout::{compact_hint, seeds, Layout, Options, Seed};
 
 #[test]
+fn attention_window_is_opt_in_and_decode_only() {
+    use mini_layout::AttentionStart;
+    use std::ffi::OsStr;
+
+    assert_eq!(AttentionStart::parse(None).unwrap(), AttentionStart::Eager);
+    for (name, mode) in [
+        ("eager", AttentionStart::Eager),
+        ("window", AttentionStart::FusedWindow),
+    ] {
+        assert_eq!(AttentionStart::parse(Some(OsStr::new(name))).unwrap(), mode);
+    }
+    for invalid in ["", "auto", "1", "Window", "fused"] {
+        assert!(AttentionStart::parse(Some(OsStr::new(invalid))).is_err());
+    }
+    assert!(!AttentionStart::Eager.fuses(false, 1, 1));
+    let window = AttentionStart::FusedWindow;
+    assert!(window.fuses(false, 1, 1));
+    assert!(!window.fuses(true, 1, 1));
+    assert!(!window.fuses(true, 1, 32));
+    assert!(!window.fuses(false, 1, 2));
+    assert!(!window.fuses(false, 2, 1));
+}
+
+#[test]
 fn mlp_tail_is_opt_in_and_decode_only() {
     use mini_layout::MlpTail;
     use std::ffi::OsStr;

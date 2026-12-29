@@ -94,18 +94,89 @@ fn mini_cached_matches_eager() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Apple Silicon with Metal"]
+fn mini_attention_window_matches_eager() -> Result<()> {
+    const C: usize = 2304;
+    let stream = Stream::metal(0)?;
+    let glue = LoopGlueKernels::new(stream.clone());
+    let values = |n: usize, offset: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 73 + offset) % 251) as f32 - 125.0) / 71.0)
+            .collect()
+    };
+    let bf = MlxDType::BF16;
+    let w = Array::from_f32(&stream, &[C, 4], &values(C * 4, 31))?.cast(bf)?;
+    let h = Array::from_f32(&stream, &[1, 1, C], &values(C, 97))?.cast(bf)?;
+    let scale = 1.0 / 5.0_f32.sqrt();
+    let mut reference = Array::from_f32(&stream, &[1, 3, C], &values(C * 3, 11))?;
+    let mut history = reference.clone();
+    let bad = history.cast(bf)?;
+    assert!(mini_attention_window(&glue, &h, &w, &bad, scale, &h, false).is_err());
+    let multi = Array::zeros(&stream, &[1, 2, C], bf)?;
+    assert!(mini_attention_window(&glue, &multi, &w, &history, scale, &multi, true).is_err());
+
+    // Exercise both residual branches through two full history rollovers.
+    for step in 0..6 {
+        let a = Array::from_f32(&stream, &[1, 1, C], &values(C, step * 47))?.cast(bf)?;
+        let boundary = step % 2 == 0;
+        let (conv, window) = static_conv_eager(&a, &w, &reference, scale)?;
+        let expected = if boundary {
+            conv.cast(MlxDType::F32)?
+        } else {
+            h.cast(MlxDType::F32)?.add(&conv.cast(MlxDType::F32)?)?
+        };
+        let (actual, xp) = mini_attention_window(&glue, &a, &w, &history, scale, &h, boundary)?;
+        assert_eq!(actual.shape(), &[1, 1, C]);
+        assert_eq!(actual.dtype(), MlxDType::F32);
+        assert_eq!(xp.shape(), &[1, 4, C]);
+        assert_eq!(xp.dtype(), MlxDType::F32);
+        assert!(
+            actual.to_bytes()? == expected.to_bytes()?,
+            "attention residual at step {step}"
+        );
+        assert!(
+            xp.to_bytes()? == window.to_bytes()?,
+            "window at step {step}"
+        );
+        reference = window.slice_axis(1, 1, 4)?.copy()?;
+        history = xp.slice_axis(1, 1, 4)?.copy()?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
 fn mini_cached_streaming_mlp_tail_parity() -> Result<()> {
+    streaming_parity(&[
+        (AttentionStart::Eager, MlpTail::Eager),
+        (AttentionStart::Eager, MlpTail::Fused),
+    ])
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
+fn mini_cached_streaming_attention_window_parity() -> Result<()> {
+    streaming_parity(&[
+        (AttentionStart::Eager, MlpTail::Eager),
+        (AttentionStart::FusedWindow, MlpTail::Eager),
+        (AttentionStart::Eager, MlpTail::Fused),
+        (AttentionStart::FusedWindow, MlpTail::Fused),
+    ])
+}
+
+fn streaming_parity(modes: &[(AttentionStart, MlpTail)]) -> Result<()> {
     let dir = std::path::PathBuf::from(std::env::var_os("INKLING2_BASE_DIR").unwrap());
     let backend = MlxBackend::new(0)?;
     let mut model = MetalInkling2::load(&dir, Device::Metal(0), backend, Some("mini-cached"))?;
     let tokens = [1u32, 2, 3, 4];
     // Exercise the real streaming driver, including reset and a one-token prompt.
-    // Set the tail on this instance only. Never mutate the process environment.
+    // Set both switches on this instance only. Never mutate the process environment.
     for prompt in [&tokens[..1], &tokens[..]] {
         let mut observations = Vec::new();
-        for tail in [MlpTail::Eager, MlpTail::Fused] {
+        for &(start, tail) in modes {
+            model.mini_attn_start = start;
             model.mini_mlp_tail = tail;
+            model.attention_window_visits.set(0);
             model.fused_tail_visits.set(0);
             *model.parity_routes.borrow_mut() = Some(Vec::new());
             let mut published = Vec::new();
@@ -118,6 +189,11 @@ fn mini_cached_streaming_mlp_tail_parity() -> Result<()> {
             assert_eq!(published, output);
             assert_eq!(published.len(), 5);
             let end = prompt.len() + 4;
+            let windows = match start {
+                AttentionStart::Eager => 0,
+                AttentionStart::FusedWindow => 4 * 48,
+            };
+            assert_eq!(model.attention_window_visits.get(), windows);
             let expected = if tail == MlpTail::Fused { 4 * 48 } else { 0 };
             assert_eq!(model.fused_tail_visits.get(), expected);
             let routes = model.parity_routes.borrow_mut().take().unwrap();
@@ -127,18 +203,29 @@ fn mini_cached_streaming_mlp_tail_parity() -> Result<()> {
             let mut history = Sha256::new();
             for visit in &model.cache.visits {
                 assert_eq!(visit.kv.offset, end);
-                let state = visit.conv[3].as_array(model.stream(), 3, 2304)?;
-                assert_eq!(state.shape(), &[1, 3, 2304]);
-                assert_eq!(state.dtype(), MlxDType::F32);
-                history.update(state.to_bytes()?);
+                for slot in [2, 3] {
+                    let state = visit.conv[slot].as_array(model.stream(), 3, 2304)?;
+                    assert_eq!(state.shape(), &[1, 3, 2304]);
+                    assert_eq!(state.dtype(), MlxDType::F32);
+                    history.update(state.to_bytes()?);
+                }
             }
-            observations.push((published, routes, stats.decode_bytes, history.finalize()));
+            let cache = (
+                stats.decode_bytes,
+                stats.hits,
+                stats.misses,
+                stats.evictions,
+            );
+            observations.push((published, routes, cache, history.finalize()));
         }
-        assert_eq!(
-            observations[0], observations[1],
-            "prompt length {}",
-            prompt.len()
-        );
+        for (mode, other) in modes.iter().zip(&observations).skip(1) {
+            assert_eq!(
+                &observations[0],
+                other,
+                "mode {mode:?}, prompt length {}",
+                prompt.len()
+            );
+        }
     }
     Ok(())
 }

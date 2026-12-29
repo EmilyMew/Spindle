@@ -6,7 +6,7 @@
 //! Apple MLX 0.32.4's `reduce_row.h` / `rms_norm.metal` (MIT).
 
 use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
-use apxinf_core::Result;
+use apxinf_core::{Error, Result};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -175,6 +175,16 @@ const CONVF_SOURCE: &str = r#"
     const int xr = int(x_strides[1]);
     const int xc = int(x_strides[2]);
     float xv[K];
+#if NEXT_STATE
+    // A single decode token consumes four taps and retains the last three.
+    xv[0] = s0[ci];
+    xv[1] = s1[ci];
+    xv[2] = s2[ci];
+    xv[3] = static_cast<float>(x[ti * xr + ci * xc]);
+    xp[ci] = xv[1];
+    xp[C + ci] = xv[2];
+    xp[2 * C + ci] = xv[3];
+#else
     if (BATCH_IND) {
       // Continuous batching: each row ti in 0..L-1 is an independent request with its own
       // stacked [L, C] conv state slices s0/s1/s2; writes new x[ti] to xp[ti, ci].
@@ -210,6 +220,7 @@ const CONVF_SOURCE: &str = r#"
       }
       xp[size_t(ti + K - 1) * C + ci] = xv[K - 1];
     }
+#endif
 #if DYN
     const int head = ci / D;
     const int dr = int(dyn_strides[1]);
@@ -781,13 +792,19 @@ pub enum ConvFusedEpilogue<'a> {
     ResidualOut { res: &'a Array, out_dtype: MlxDType },
 }
 
+enum ConvHistory {
+    Window,
+    BatchRows,
+    NextState,
+}
+
 /// Cached Metal kernels for L2 clip, RMS norm, short causal convs, and prefill glue fusions.
 pub struct LoopGlueKernels {
     stream: Stream,
     l2_clip: OnceCell<MetalKernel>,
     rms: OnceCell<MetalKernel>,
     conv_window: OnceCell<MetalKernel>,
-    convf: RefCell<HashMap<(bool, u8), MetalKernel>>,
+    convf: RefCell<HashMap<(bool, u8, bool), MetalKernel>>,
     prefill_static_conv: OnceCell<MetalKernel>,
     prefill_dynamic_conv: OnceCell<MetalKernel>,
     prefill_mix_head: OnceCell<MetalKernel>,
@@ -1015,6 +1032,75 @@ impl LoopGlueKernels {
         tree_alts: usize,
         batch_ind: bool,
     ) -> Result<(Array, Array)> {
+        let history = if batch_ind {
+            ConvHistory::BatchRows
+        } else {
+            ConvHistory::Window
+        };
+        self.conv_fused_impl(
+            x, w, state, scale, dyn_taps, heads, epilogue, tree_alts, history,
+        )
+    }
+
+    /// Single-token static four-tap convolution with residual addition.
+    /// `x` and `w` are BF16 with shapes `[1, 1, C]` and `[C, 4]` respectively.
+    /// Each history row and the residual are F32 tensors of shape `[1, 1, C]`.
+    /// Returns BF16 output and the next F32 history `[s1, s2, x]` of shape `[1, 3, C]`.
+    pub fn conv_decode_residual(
+        &self,
+        x: &Array,
+        w: &Array,
+        state: &[Array; 3],
+        scale: f32,
+        res: &Array,
+    ) -> Result<(Array, Array)> {
+        let c = x.shape().last().copied().unwrap_or(0);
+        // The kernel indexes the four weights per channel with signed int offsets.
+        if c == 0
+            || c > i32::MAX as usize / 4
+            || x.shape() != &[1, 1, c]
+            || x.dtype() != MlxDType::BF16
+            || w.shape() != &[c, 4]
+            || w.dtype() != MlxDType::BF16
+            || res.shape() != x.shape()
+            || res.dtype() != MlxDType::F32
+            || state
+                .iter()
+                .any(|s| s.shape() != x.shape() || s.dtype() != MlxDType::F32)
+        {
+            return Err(Error::Contract("unexpected decode convolution layout"));
+        }
+        self.conv_fused_impl(
+            x,
+            w,
+            state,
+            scale,
+            None,
+            0,
+            ConvFusedEpilogue::ResidualOut {
+                res,
+                out_dtype: MlxDType::BF16,
+            },
+            0,
+            ConvHistory::NextState,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_fused_impl(
+        &self,
+        x: &Array,
+        w: &Array,
+        state: &[Array; 3],
+        scale: f32,
+        dyn_taps: Option<&Array>,
+        heads: usize,
+        epilogue: ConvFusedEpilogue<'_>,
+        tree_alts: usize,
+        history: ConvHistory,
+    ) -> Result<(Array, Array)> {
+        let batch_ind = matches!(history, ConvHistory::BatchRows);
+        let next_state = matches!(history, ConvHistory::NextState);
         let (_, length, c) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let is_dyn = dyn_taps.is_some();
         let k = if is_dyn {
@@ -1027,7 +1113,7 @@ impl LoopGlueKernels {
             ConvFusedEpilogue::ResidualStart { .. } => 1,
             ConvFusedEpilogue::ResidualOut { .. } => 2,
         };
-        let key = (is_dyn, mode);
+        let key = (is_dyn, mode, next_state);
         let mut cache = self.convf.borrow_mut();
         if !cache.contains_key(&key) {
             let mut names = vec!["s0", "s1", "s2", "x", "w", "scale"];
@@ -1040,15 +1126,24 @@ impl LoopGlueKernels {
                 names.push("res");
             }
             let src = format!(
-                "#define DYN {}\n#define MODE {}\n{CONVF_SOURCE}",
-                is_dyn as i32, mode
+                "#define DYN {}\n#define MODE {}\n#define NEXT_STATE {}\n{CONVF_SOURCE}",
+                is_dyn as i32, mode, next_state as i32
             );
-            let name = format!(
-                "et_inkling2_convf_{}_{}",
-                if is_dyn { "dyn" } else { "static" },
-                mode
-            );
-            let kernel = MetalKernel::new_strided(
+            let kind = if next_state {
+                "static_next"
+            } else if is_dyn {
+                "dyn"
+            } else {
+                "static"
+            };
+            let name = format!("et_inkling2_convf_{kind}_{mode}");
+            // The decode specialization indexes the three rows and residual linearly.
+            let build = if next_state {
+                MetalKernel::new
+            } else {
+                MetalKernel::new_strided
+            };
+            let kernel = build(
                 &self.stream,
                 &name,
                 &names,
@@ -1095,7 +1190,11 @@ impl LoopGlueKernels {
             }
         };
         let y_shape = [1, length, c];
-        let xp_shape = if batch_ind { [1, length, c] } else { [1, k - 1 + length, c] };
+        let xp_shape = match history {
+            ConvHistory::Window => [1, k - 1 + length, c],
+            ConvHistory::BatchRows => [1, length, c],
+            ConvHistory::NextState => [1, 3, c],
+        };
         let mut outs = unsafe {
             kernel.call(
                 &inputs,
@@ -1479,4 +1578,75 @@ impl LoopGlueKernels {
         };
         Ok(outs.remove(0))
     }
+}
+
+#[test]
+#[ignore = "requires Apple Silicon with Metal"]
+fn decode_residual_matches_window_across_history_rollover() -> Result<()> {
+    const C: usize = 2304;
+    let stream = Stream::metal(0)?;
+    let glue = LoopGlueKernels::new(stream.clone());
+    let values = |n: usize, offset: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 73 + offset) % 251) as f32 - 125.0) / 64.0)
+            .collect()
+    };
+    let rows = |history: &Array| -> Result<[Array; 3]> {
+        Ok([
+            history.slice_axis(1, 0, 1)?,
+            history.slice_axis(1, 1, 2)?,
+            history.slice_axis(1, 2, 3)?,
+        ])
+    };
+    let bf = MlxDType::BF16;
+    let w = Array::from_f32(&stream, &[C, 4], &values(C * 4, 31))?.cast(bf)?;
+    let res = Array::from_f32(&stream, &[1, 1, C], &values(C, 97))?;
+    let scale = 1.0 / 5.0_f32.sqrt();
+    let mut reference = Array::from_f32(&stream, &[1, 3, C], &values(C * 3, 11))?;
+    let mut history = reference.clone();
+    let multi = Array::zeros(&stream, &[1, 2, C], bf)?;
+    let multi_res = Array::zeros(&stream, &[1, 2, C], MlxDType::F32)?;
+    assert!(glue
+        .conv_decode_residual(&multi, &w, &rows(&history)?, scale, &multi_res)
+        .is_err());
+    let token = res.cast(bf)?;
+    let mut bad_rows = rows(&history)?;
+    bad_rows[1] = token.clone();
+    assert!(glue
+        .conv_decode_residual(&token, &w, &bad_rows, scale, &res)
+        .is_err());
+
+    // Reuse one kernel cache for both output layouts throughout the chain.
+    for step in 0..6 {
+        let x = Array::from_f32(&stream, &[1, 1, C], &values(C, step * 47))?.cast(bf)?;
+        let (expected, window) = glue.conv_fused(
+            &x,
+            &w,
+            &rows(&reference)?,
+            scale,
+            None,
+            0,
+            ConvFusedEpilogue::ResidualOut {
+                res: &res,
+                out_dtype: bf,
+            },
+        )?;
+        let (actual, next) = glue.conv_decode_residual(&x, &w, &rows(&history)?, scale, &res)?;
+        assert_eq!(window.shape(), &[1, 4, C]);
+        assert_eq!(next.shape(), &[1, 3, C]);
+        assert_eq!(next.dtype(), MlxDType::F32);
+        assert_eq!(actual.shape(), &[1, 1, C]);
+        assert_eq!(actual.dtype(), bf);
+        reference = window.slice_axis(1, 1, 4)?.copy()?;
+        assert!(
+            expected.to_bytes()? == actual.to_bytes()?,
+            "output at step {step}"
+        );
+        assert!(
+            reference.to_bytes()? == next.to_bytes()?,
+            "history at step {step}"
+        );
+        history = next;
+    }
+    Ok(())
 }

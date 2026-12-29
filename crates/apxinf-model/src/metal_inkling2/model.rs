@@ -8,6 +8,7 @@
 //!
 //! For `mini-cached`, set `APXINF_INKLING2_MLP_TAIL=fused` before loading to
 //! fuse the post-MoE convolution and residual during single-token decode.
+//! The fused kernel writes the three FP32 history rows for the next token directly.
 //! The default is `eager`. Both modes support host and device token feedback.
 
 use super::{
@@ -2529,16 +2530,11 @@ impl MetalInkling2 {
         };
         let m = m_flat.reshape(&[b, length, hidden])?;
 
-        // A one-token prompt is still prefill. Both token sources share this
-        // tail and the same history copy and stream submission below.
+        // A one-token prompt is still prefill. Fused decode returns exactly
+        // `keep` rows, so the shared update below can store them directly.
         let (out_h, s3_next) = if self.mini_mlp_tail.fuses(prefill, b, length) {
             if keep != 3
                 || dtype != MlxDType::BF16
-                || m.dtype() != dtype
-                || layer.mlp_conv.shape() != &[hidden, 4]
-                || layer.mlp_conv.dtype() != dtype
-                || residual.shape() != &[1, 1, hidden]
-                || residual.dtype() != MlxDType::F32
                 || s3.shape() != &[1, 3, hidden]
                 || s3.dtype() != MlxDType::F32
             {
@@ -2547,19 +2543,12 @@ impl MetalInkling2 {
             let rows = visit_cache.conv[3].as_rows(stream, hidden)?;
             #[cfg(test)]
             self.fused_tail_visits.set(self.fused_tail_visits.get() + 1);
-            self.kernels.glue.conv_fused_ex(
+            self.kernels.glue.conv_decode_residual(
                 &m,
                 &layer.mlp_conv,
                 &rows,
                 layer.conv_scale,
-                None,
-                0,
-                ConvFusedEpilogue::ResidualOut {
-                    res: &residual,
-                    out_dtype: dtype,
-                },
-                0,
-                false,
+                &residual,
             )?
         } else {
             let (m_c, s3_next) = if pf && b == 1 && length >= keep {

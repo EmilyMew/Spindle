@@ -145,35 +145,113 @@ fn mini_attention_window_matches_eager() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
-fn mini_cached_streaming_mlp_tail_parity() -> Result<()> {
-    streaming_parity(&[
-        (AttentionStart::Eager, MlpTail::Eager),
-        (AttentionStart::Eager, MlpTail::Fused),
-    ])
+#[ignore = "requires Apple Silicon with Metal"]
+fn mini_sliding_kv_matches_eager() -> Result<()> {
+    const C: usize = 1024;
+    let stream = Stream::metal(0)?;
+    let glue = LoopGlueKernels::new(stream.clone());
+    let data = |shape: &[usize], seed: usize| {
+        let values: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|i| (((i * 37 + seed) % 251) as f32 - 125.0) / 128.0)
+            .collect();
+        Array::from_f32(&stream, shape, &values)
+    };
+    let bf = MlxDType::BF16;
+    let weights = [data(&[C, 4], 13)?.cast(bf)?, data(&[C, 4], 59)?.cast(bf)?];
+    let mut reference = [data(&[1, 3, C], 7)?, data(&[1, 3, C], 89)?];
+    let mut history = reference.clone();
+    let scale = 1.0 / 5.0_f32.sqrt();
+    let x = data(&[1, 1, C], 42)?.cast(bf)?;
+    let bad = history[0].cast(bf)?;
+    assert!(mini_sliding_conv(&glue, &x, &weights[0], &bad, scale).is_err());
+    let short = weights[1].slice_axis(1, 0, 3)?;
+    assert!(mini_sliding_conv(&glue, &x, &short, &history[1], scale).is_err());
+
+    // Roll both histories twice, alternating packed and interleaved K/V views.
+    for step in 0..6 {
+        let owner = data(&[1, 1, 2 * C], 41 * step)?.cast(bf)?;
+        for lane in 0..2 {
+            let x = if step % 2 == 0 {
+                owner.slice_axis(2, lane * C, (lane + 1) * C)?
+            } else {
+                owner.slice_strided(&[0, 0, lane], &[1, 1, 2 * C], &[1, 1, 2])?
+            };
+            let w = &weights[lane];
+            let (expected, window) = static_conv_eager(&x, w, &reference[lane], scale)?;
+            let (actual, xp) = mini_sliding_conv(&glue, &x, w, &history[lane], scale)?;
+            assert_eq!(actual.shape(), &[1, 1, C]);
+            assert_eq!(actual.dtype(), bf);
+            assert_eq!(xp.shape(), &[1, 4, C]);
+            assert_eq!(xp.dtype(), MlxDType::F32);
+            assert!(
+                actual.to_bytes()? == expected.to_bytes()?,
+                "output at step {step}, lane {lane}"
+            );
+            assert!(
+                xp.to_bytes()? == window.to_bytes()?,
+                "window at step {step}, lane {lane}"
+            );
+            reference[lane] = window.slice_axis(1, 1, 4)?.copy()?;
+            history[lane] = xp.slice_axis(1, 1, 4)?.copy()?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
 #[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
-fn mini_cached_streaming_attention_window_parity() -> Result<()> {
-    streaming_parity(&[
-        (AttentionStart::Eager, MlpTail::Eager),
-        (AttentionStart::FusedWindow, MlpTail::Eager),
-        (AttentionStart::Eager, MlpTail::Fused),
-        (AttentionStart::FusedWindow, MlpTail::Fused),
-    ])
+fn mini_cached_streaming_mlp_tail_parity() -> Result<()> {
+    streaming_parity(
+        &[SlidingKv::Eager],
+        &[
+            (AttentionStart::Eager, MlpTail::Eager),
+            (AttentionStart::Eager, MlpTail::Fused),
+        ],
+    )
 }
 
-fn streaming_parity(modes: &[(AttentionStart, MlpTail)]) -> Result<()> {
+const ATTENTION_TAIL_MODES: &[(AttentionStart, MlpTail)] = &[
+    (AttentionStart::Eager, MlpTail::Eager),
+    (AttentionStart::FusedWindow, MlpTail::Eager),
+    (AttentionStart::Eager, MlpTail::Fused),
+    (AttentionStart::FusedWindow, MlpTail::Fused),
+];
+
+#[test]
+#[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
+fn mini_cached_streaming_attention_window_parity() -> Result<()> {
+    streaming_parity(&[SlidingKv::Eager], ATTENTION_TAIL_MODES)
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
+fn mini_cached_streaming_sliding_kv_parity() -> Result<()> {
+    streaming_parity(&[SlidingKv::Eager, SlidingKv::Split], ATTENTION_TAIL_MODES)
+}
+
+fn streaming_parity(
+    kv_modes: &[SlidingKv],
+    other_modes: &[(AttentionStart, MlpTail)],
+) -> Result<()> {
+    let modes: Vec<_> = kv_modes
+        .iter()
+        .flat_map(|&kv| {
+            other_modes
+                .iter()
+                .map(move |&(start, tail)| (kv, start, tail))
+        })
+        .collect();
     let dir = std::path::PathBuf::from(std::env::var_os("INKLING2_BASE_DIR").unwrap());
     let backend = MlxBackend::new(0)?;
     let mut model = MetalInkling2::load(&dir, Device::Metal(0), backend, Some("mini-cached"))?;
     let tokens = [1u32, 2, 3, 4];
     // Exercise the real streaming driver, including reset and a one-token prompt.
-    // Set both switches on this instance only. Never mutate the process environment.
+    // Set the switches on this instance only. Never mutate the process environment.
     for prompt in [&tokens[..1], &tokens[..]] {
         let mut observations = Vec::new();
-        for &(start, tail) in modes {
+        for &(kv, start, tail) in &modes {
+            model.mini_sliding_kv = kv;
+            model.split_kv_visits.set(0);
             model.mini_attn_start = start;
             model.mini_mlp_tail = tail;
             model.attention_window_visits.set(0);
@@ -189,6 +267,9 @@ fn streaming_parity(modes: &[(AttentionStart, MlpTail)]) -> Result<()> {
             assert_eq!(published, output);
             assert_eq!(published.len(), 5);
             let end = prompt.len() + 4;
+            // Each decode visits 40 sliding and 8 global attention slots.
+            let split = if kv == SlidingKv::Split { 4 * 40 } else { 0 };
+            assert_eq!(model.split_kv_visits.get(), split);
             let windows = match start {
                 AttentionStart::Eager => 0,
                 AttentionStart::FusedWindow => 4 * 48,
@@ -203,9 +284,17 @@ fn streaming_parity(modes: &[(AttentionStart, MlpTail)]) -> Result<()> {
             let mut history = Sha256::new();
             for visit in &model.cache.visits {
                 assert_eq!(visit.kv.offset, end);
-                for slot in [2, 3] {
-                    let state = visit.conv[slot].as_array(model.stream(), 3, 2304)?;
-                    assert_eq!(state.shape(), &[1, 3, 2304]);
+                // Compare only valid cache positions, excluding unused capacity.
+                assert_eq!(visit.kv.buf_len, end);
+                for plane in [&visit.kv.keys, &visit.kv.values] {
+                    let valid = plane.as_ref().unwrap().slice_axis(2, 0, end)?;
+                    assert_eq!(valid.shape(), &[1, 8, end, 128]);
+                    assert_eq!(valid.dtype(), MlxDType::BF16);
+                    history.update(valid.contiguous()?.to_bytes()?);
+                }
+                for (slot, width) in [1024, 1024, 2304, 2304].into_iter().enumerate() {
+                    let state = visit.conv[slot].as_array(model.stream(), 3, width)?;
+                    assert_eq!(state.shape(), &[1, 3, width]);
                     assert_eq!(state.dtype(), MlxDType::F32);
                     history.update(state.to_bytes()?);
                 }

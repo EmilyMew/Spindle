@@ -7,6 +7,27 @@ mod mini_layout;
 use mini_layout::{compact_hint, seeds, Layout, Options, Seed};
 
 #[test]
+fn sliding_kv_is_opt_in_and_decode_only() {
+    use mini_layout::SlidingKv;
+    use std::ffi::OsStr;
+
+    assert_eq!(SlidingKv::parse(None).unwrap(), SlidingKv::Eager);
+    for (name, mode) in [("eager", SlidingKv::Eager), ("split", SlidingKv::Split)] {
+        assert_eq!(SlidingKv::parse(Some(OsStr::new(name))).unwrap(), mode);
+    }
+    for invalid in ["", "auto", "1", "Split", "joint", "window", "fused"] {
+        assert!(SlidingKv::parse(Some(OsStr::new(invalid))).is_err());
+    }
+    assert!(!SlidingKv::Eager.fuses(false, 1, 1));
+    let split = SlidingKv::Split;
+    assert!(split.fuses(false, 1, 1));
+    assert!(!split.fuses(true, 1, 1));
+    assert!(!split.fuses(true, 1, 32));
+    assert!(!split.fuses(false, 1, 2));
+    assert!(!split.fuses(false, 2, 1));
+}
+
+#[test]
 fn attention_window_is_opt_in_and_decode_only() {
     use mini_layout::AttentionStart;
     use std::ffi::OsStr;

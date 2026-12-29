@@ -11,13 +11,15 @@
 //! The fused kernel writes the three FP32 history rows for the next token directly.
 //! Independently, `APXINF_INKLING2_ATTN_START=window` fuses the attention
 //! output convolution and residual start, retaining the four-row window.
-//! Both settings default to `eager` and support host and device token feedback.
+//! `APXINF_INKLING2_SLIDING_KV=split` fuses the static K and V convolutions
+//! separately on sliding layers during single-token decode.
+//! All three settings default to `eager` and support host and device token feedback.
 
 use super::{
     cache::{ConvSlotState, ModelCache, SwaKvSnapshot, VisitCache},
     config::Config,
     draft::{DSparkDraft, DraftSampling, DraftState},
-    mini_layout::{AttentionStart, MlpTail},
+    mini_layout::{AttentionStart, MlpTail, SlidingKv},
     ngram::ngram_copy_proposal,
     weights::{AttnLayoutWeights, Inkling2Weights, LayerExperts, LayerWeights},
     Variant,
@@ -348,8 +350,11 @@ pub struct MetalInkling2 {
     fused_tail_visits: std::cell::Cell<usize>,
     #[cfg(test)]
     attention_window_visits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    split_kv_visits: std::cell::Cell<usize>,
     config: Config,
     variant: Variant,
+    mini_sliding_kv: SlidingKv,
     mini_attn_start: AttentionStart,
     mini_mlp_tail: MlpTail,
     backend: MlxBackend,
@@ -484,6 +489,40 @@ fn static_conv_eager(
     Ok((out.cast(x.dtype())?, xp))
 }
 
+fn mini_history_rows(state: &Array, width: usize) -> Result<[Array; 3]> {
+    if state.shape() != &[1, 3, width] || state.dtype() != MlxDType::F32 {
+        return Err(Error::Contract(
+            "unexpected Mini convolution history layout",
+        ));
+    }
+    Ok([
+        state.slice_axis(1, 0, 1)?,
+        state.slice_axis(1, 1, 2)?,
+        state.slice_axis(1, 2, 3)?,
+    ])
+}
+
+/// Run one side of the sliding K/V pair. Each side keeps its own FP32 window.
+fn mini_sliding_conv(
+    glue: &LoopGlueKernels,
+    x: &Array,
+    w: &Array,
+    state: &Array,
+    scale: f32,
+) -> Result<(Array, Array)> {
+    const HEADS: usize = 8;
+    const WIDTH: usize = HEADS * 128;
+    if x.shape() != &[1, 1, WIDTH]
+        || x.dtype() != MlxDType::BF16
+        || w.shape() != &[WIDTH, 4]
+        || w.dtype() != MlxDType::BF16
+    {
+        return Err(Error::Contract("unexpected Mini sliding K/V layout"));
+    }
+    let rows = mini_history_rows(state, WIDTH)?;
+    glue.conv_fused(x, w, &rows, scale, None, HEADS, ConvFusedEpilogue::None)
+}
+
 /// One cached Mini decode token. Return the FP32 residual and the full
 /// four-row window so the shared history update still owns the tail copy.
 fn mini_attention_window(
@@ -506,14 +545,7 @@ fn mini_attention_window(
     {
         return Err(Error::Contract("unexpected Mini attention window layout"));
     }
-    if state.shape() != &[1, 3, width] || state.dtype() != MlxDType::F32 {
-        return Err(Error::Contract("unexpected Mini attention history layout"));
-    }
-    let rows = [
-        state.slice_axis(1, 0, 1)?,
-        state.slice_axis(1, 1, 2)?,
-        state.slice_axis(1, 2, 3)?,
-    ];
+    let rows = mini_history_rows(state, width)?;
     glue.conv_fused(
         a,
         w,
@@ -1326,10 +1358,14 @@ impl MetalInkling2 {
         }
         let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let variant = Variant::resolve(&config, variant_opt)?;
-        let (mini_attn_start, mini_mlp_tail) = if variant == Variant::MiniCached {
-            (AttentionStart::from_env()?, MlpTail::from_env()?)
+        let (mini_sliding_kv, mini_attn_start, mini_mlp_tail) = if variant == Variant::MiniCached {
+            (
+                SlidingKv::from_env()?,
+                AttentionStart::from_env()?,
+                MlpTail::from_env()?,
+            )
         } else {
-            (AttentionStart::Eager, MlpTail::Eager)
+            (SlidingKv::Eager, AttentionStart::Eager, MlpTail::Eager)
         };
         let streamed = matches!(variant, Variant::Oq4eStream | Variant::MiniCached);
         let stream = backend.stream().clone();
@@ -1475,8 +1511,11 @@ impl MetalInkling2 {
             fused_tail_visits: std::cell::Cell::new(0),
             #[cfg(test)]
             attention_window_visits: std::cell::Cell::new(0),
+            #[cfg(test)]
+            split_kv_visits: std::cell::Cell::new(0),
             config,
             variant,
+            mini_sliding_kv,
             mini_attn_start,
             mini_mlp_tail,
             backend,
@@ -2249,20 +2288,24 @@ impl MetalInkling2 {
                     let v = pv.slice_axis(2, layer.cuts[1], layer.cuts[2])?;
                     (q, k, v, r, gate, sink)
                 };
-                let (k, ks_n) = if pf && b == 1 && length >= keep {
-                    self.kernels
-                        .glue
-                        .prefill_static_conv(&k_raw, k_conv, &s0, layer.sconv_scale)?
-                } else {
-                    static_conv_eager(&k_raw, k_conv, &s0, layer.sconv_scale)?
+                // A one-token prompt is still prefill. Only the decode path may split.
+                let split = self.mini_sliding_kv.fuses(prefill, b, length);
+                let glue = &self.kernels.glue;
+                let conv = |x: &Array, w: &Array, state: &Array| {
+                    if split {
+                        mini_sliding_conv(glue, x, w, state, layer.sconv_scale)
+                    } else if pf && b == 1 && length >= keep {
+                        glue.prefill_static_conv(x, w, state, layer.sconv_scale)
+                    } else {
+                        static_conv_eager(x, w, state, layer.sconv_scale)
+                    }
                 };
-                let (v, vs_n) = if pf && b == 1 && length >= keep {
-                    self.kernels
-                        .glue
-                        .prefill_static_conv(&v_raw, v_conv, &s1, layer.sconv_scale)?
-                } else {
-                    static_conv_eager(&v_raw, v_conv, &s1, layer.sconv_scale)?
-                };
+                let (k, ks_n) = conv(&k_raw, k_conv, &s0)?;
+                let (v, vs_n) = conv(&v_raw, v_conv, &s1)?;
+                #[cfg(test)]
+                if split {
+                    self.split_kv_visits.set(self.split_kv_visits.get() + 1);
+                }
                 (q, k, v, r, gate, sink, ks_n, vs_n)
             }
             AttnLayoutWeights::Full {

@@ -7,6 +7,34 @@ use std::{collections::HashMap, fs::File, io::Read, path::Path};
 
 pub const SHARD: &str = "model-00001-of-00001.safetensors";
 
+/// Separate K and V convolutions for Mini cached sliding attention.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum SlidingKv {
+    Eager,
+    Split,
+}
+
+impl SlidingKv {
+    pub(super) fn parse(name: Option<&std::ffi::OsStr>) -> Result<Self> {
+        match name {
+            None => Ok(Self::Eager),
+            Some(v) if v == "eager" => Ok(Self::Eager),
+            Some(v) if v == "split" => Ok(Self::Split),
+            _ => Err(Error::Contract(
+                "expected APXINF_INKLING2_SLIDING_KV=eager or split",
+            )),
+        }
+    }
+
+    pub(super) fn from_env() -> Result<Self> {
+        Self::parse(std::env::var_os("APXINF_INKLING2_SLIDING_KV").as_deref())
+    }
+
+    pub(super) fn fuses(self, prefill: bool, batch: usize, length: usize) -> bool {
+        self == Self::Split && !prefill && batch == 1 && length == 1
+    }
+}
+
 /// Attention output convolution and residual start for Mini cached decode.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) enum AttentionStart {

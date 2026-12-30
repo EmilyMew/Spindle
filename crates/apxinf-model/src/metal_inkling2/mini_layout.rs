@@ -40,6 +40,7 @@ impl SlidingKv {
 pub(super) enum AttentionStart {
     Eager,
     FusedWindow,
+    FusedNext,
 }
 
 impl AttentionStart {
@@ -48,8 +49,9 @@ impl AttentionStart {
             None => Ok(Self::Eager),
             Some(v) if v == "eager" => Ok(Self::Eager),
             Some(v) if v == "window" => Ok(Self::FusedWindow),
+            Some(v) if v == "next" => Ok(Self::FusedNext),
             _ => Err(Error::Contract(
-                "expected APXINF_INKLING2_ATTN_START=eager or window",
+                "expected APXINF_INKLING2_ATTN_START=eager, window or next",
             )),
         }
     }
@@ -58,8 +60,13 @@ impl AttentionStart {
         Self::parse(std::env::var_os("APXINF_INKLING2_ATTN_START").as_deref())
     }
 
-    pub(super) fn fuses(self, prefill: bool, batch: usize, length: usize) -> bool {
-        self == Self::FusedWindow && !prefill && batch == 1 && length == 1
+    /// A one-token prompt or restored suffix still needs the prefill path.
+    pub(super) fn for_step(self, prefill: bool, batch: usize, length: usize) -> Self {
+        if !prefill && batch == 1 && length == 1 {
+            self
+        } else {
+            Self::Eager
+        }
     }
 }
 

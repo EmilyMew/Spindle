@@ -95,7 +95,7 @@ fn mini_cached_matches_eager() -> Result<()> {
 
 #[test]
 #[ignore = "requires Apple Silicon with Metal"]
-fn mini_attention_window_matches_eager() -> Result<()> {
+fn mini_attention_window_matches_eager_and_next() -> Result<()> {
     const C: usize = 2304;
     let stream = Stream::metal(0)?;
     let glue = LoopGlueKernels::new(stream.clone());
@@ -110,12 +110,31 @@ fn mini_attention_window_matches_eager() -> Result<()> {
     let scale = 1.0 / 5.0_f32.sqrt();
     let mut reference = Array::from_f32(&stream, &[1, 3, C], &values(C * 3, 11))?;
     let mut history = reference.clone();
+    let mut direct = reference.clone();
     let bad = history.cast(bf)?;
     assert!(mini_attention_window(&glue, &h, &w, &bad, scale, &h, false).is_err());
     let multi = Array::zeros(&stream, &[1, 2, C], bf)?;
     assert!(mini_attention_window(&glue, &multi, &w, &history, scale, &multi, true).is_err());
 
-    // Exercise both residual branches through two full history rollovers.
+    let rows = mini_history_rows(&direct, C)?;
+    assert!(glue
+        .conv_decode_residual_start(&multi, &w, &rows, scale, &multi, true)
+        .is_err());
+    assert!(glue
+        .conv_decode_residual_start(&h, &w, &rows, scale, &rows[0], false)
+        .is_err());
+    let short = Array::zeros(&stream, &[C, 3], bf)?;
+    assert!(glue
+        .conv_decode_residual_start(&h, &short, &rows, scale, &h, false)
+        .is_err());
+    let mut bad_rows = rows;
+    bad_rows[1] = h.clone();
+    assert!(glue
+        .conv_decode_residual_start(&h, &w, &bad_rows, scale, &h, true)
+        .is_err());
+
+    // Use one kernel cache, but roll each mode's own history through both
+    // residual branches. A full window and a direct next state differ in size.
     for step in 0..6 {
         let a = Array::from_f32(&stream, &[1, 1, C], &values(C, step * 47))?.cast(bf)?;
         let boundary = step % 2 == 0;
@@ -126,10 +145,16 @@ fn mini_attention_window_matches_eager() -> Result<()> {
             h.cast(MlxDType::F32)?.add(&conv.cast(MlxDType::F32)?)?
         };
         let (actual, xp) = mini_attention_window(&glue, &a, &w, &history, scale, &h, boundary)?;
+        let rows = mini_history_rows(&direct, C)?;
+        let (res, next) = glue.conv_decode_residual_start(&a, &w, &rows, scale, &h, boundary)?;
         assert_eq!(actual.shape(), &[1, 1, C]);
         assert_eq!(actual.dtype(), MlxDType::F32);
         assert_eq!(xp.shape(), &[1, 4, C]);
         assert_eq!(xp.dtype(), MlxDType::F32);
+        assert_eq!(res.shape(), &[1, 1, C]);
+        assert_eq!(res.dtype(), MlxDType::F32);
+        assert_eq!(next.shape(), &[1, 3, C]);
+        assert_eq!(next.dtype(), MlxDType::F32);
         assert!(
             actual.to_bytes()? == expected.to_bytes()?,
             "attention residual at step {step}"
@@ -140,6 +165,15 @@ fn mini_attention_window_matches_eager() -> Result<()> {
         );
         reference = window.slice_axis(1, 1, 4)?.copy()?;
         history = xp.slice_axis(1, 1, 4)?.copy()?;
+        assert!(
+            res.to_bytes()? == expected.to_bytes()?,
+            "direct residual at step {step}"
+        );
+        assert!(
+            next.to_bytes()? == reference.to_bytes()?,
+            "direct history at step {step}"
+        );
+        direct = next;
     }
     Ok(())
 }
@@ -213,9 +247,27 @@ fn mini_cached_streaming_mlp_tail_parity() -> Result<()> {
 const ATTENTION_TAIL_MODES: &[(AttentionStart, MlpTail)] = &[
     (AttentionStart::Eager, MlpTail::Eager),
     (AttentionStart::FusedWindow, MlpTail::Eager),
+    (AttentionStart::FusedNext, MlpTail::Eager),
     (AttentionStart::Eager, MlpTail::Fused),
     (AttentionStart::FusedWindow, MlpTail::Fused),
+    (AttentionStart::FusedNext, MlpTail::Fused),
 ];
+
+fn assert_attention_visits(model: &MetalInkling2, decode_steps: usize) {
+    let visits = decode_steps * 48;
+    let expected = match model.mini_attn_start {
+        AttentionStart::Eager => (0, 0),
+        AttentionStart::FusedWindow => (visits, 0),
+        AttentionStart::FusedNext => (0, visits),
+    };
+    assert_eq!(
+        (
+            model.attention_window_visits.get(),
+            model.attention_next_visits.get()
+        ),
+        expected,
+    );
+}
 
 #[test]
 #[ignore = "requires Apple Silicon and original INKLING2_BASE_DIR"]
@@ -255,6 +307,7 @@ fn streaming_parity(
             model.mini_attn_start = start;
             model.mini_mlp_tail = tail;
             model.attention_window_visits.set(0);
+            model.attention_next_visits.set(0);
             model.fused_tail_visits.set(0);
             *model.parity_routes.borrow_mut() = Some(Vec::new());
             let mut published = Vec::new();
@@ -270,11 +323,7 @@ fn streaming_parity(
             // Each decode visits 40 sliding and 8 global attention slots.
             let split = if kv == SlidingKv::Split { 4 * 40 } else { 0 };
             assert_eq!(model.split_kv_visits.get(), split);
-            let windows = match start {
-                AttentionStart::Eager => 0,
-                AttentionStart::FusedWindow => 4 * 48,
-            };
-            assert_eq!(model.attention_window_visits.get(), windows);
+            assert_attention_visits(&model, 4);
             let expected = if tail == MlpTail::Fused { 4 * 48 } else { 0 };
             assert_eq!(model.fused_tail_visits.get(), expected);
             let routes = model.parity_routes.borrow_mut().take().unwrap();
@@ -334,9 +383,14 @@ fn mini_cached_archive_parity() -> Result<()> {
     let mut b: Vec<u32> = (1..=265).collect();
     b[128] = 902;
     let page_aligned = &a[..256];
+    let configured = model.mini_attn_start;
     // Fresh reference runs do not access the archive. Check the last projection,
     // every decoded distribution and valid KV/conv state after each step.
-    let mut run = |ids: &[u32], expected: Option<(usize, usize)>| -> Result<([u8; 32], Vec<u32>)> {
+    type Snapshot = ([u8; 32], Vec<u32>);
+    let mut run = |ids: &[u32], expected: Option<(usize, usize)>, start| -> Result<Snapshot> {
+        model.mini_attn_start = start;
+        model.attention_window_visits.set(0);
+        model.attention_next_visits.set(0);
         model.mini_archive = match expected {
             None => None,
             Some(_) => Some(Store::new(root.path().join("prefix"), [1; 32], 1 << 30)?),
@@ -360,6 +414,7 @@ fn mini_cached_archive_parity() -> Result<()> {
         let mut hash = Sha256::new();
         let mut observed = Vec::new();
         for step in 0..4 {
+            assert_attention_visits(&model, step);
             let end = ids.len() + step;
             let logits = backend.array(&result)?;
             hash.update(logits.to_bytes()?);
@@ -394,9 +449,9 @@ fn mini_cached_archive_parity() -> Result<()> {
         }
         Ok((hash.finalize().into(), observed))
     };
-    let baseline_a = run(&a, None)?;
-    let baseline_b = run(&b, None)?;
-    let aligned = run(page_aligned, None)?;
+    let baseline_a = run(&a, None, configured)?;
+    let baseline_b = run(&b, None, configured)?;
+    let aligned = run(page_aligned, None, configured)?;
     for (prompt, reference, reuse, writes) in [
         (a.as_slice(), &baseline_a, 0usize, 2),
         (b.as_slice(), &baseline_b, 128, 1),
@@ -405,15 +460,38 @@ fn mini_cached_archive_parity() -> Result<()> {
         (page_aligned, &aligned, 0, 1),
         (page_aligned, &aligned, 128, 0),
     ] {
-        let (actual, routes) = run(prompt, Some((reuse, writes)))?;
-        assert_eq!(actual, reference.0, "prompt={} reuse={reuse}", prompt.len());
         let mut expected = Vec::new();
         let prefill = 48 * prompt.len() * 8;
         for visit in reference.1[..prefill].chunks_exact(prompt.len() * 8) {
             expected.extend_from_slice(&visit[reuse * 8..]);
         }
         expected.extend_from_slice(&reference.1[prefill..]);
-        assert_eq!(routes, expected);
+        // Reopen the same two pages for both the one- and nine-token suffixes.
+        // The attention choice may change only the subsequent decode work.
+        let modes = if reuse == 256 {
+            &[
+                AttentionStart::Eager,
+                AttentionStart::FusedWindow,
+                AttentionStart::FusedNext,
+            ][..]
+        } else {
+            std::slice::from_ref(&configured)
+        };
+        for &start in modes {
+            let (actual, routes) = run(prompt, Some((reuse, writes)), start)?;
+            assert_eq!(
+                actual,
+                reference.0,
+                "{start:?} prompt={} reuse={reuse}",
+                prompt.len()
+            );
+            assert_eq!(
+                routes,
+                expected,
+                "{start:?} prompt={} reuse={reuse}",
+                prompt.len()
+            );
+        }
     }
     Ok(())
 }

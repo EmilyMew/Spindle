@@ -28,7 +28,7 @@ fn sliding_kv_is_opt_in_and_decode_only() {
 }
 
 #[test]
-fn attention_window_is_opt_in_and_decode_only() {
+fn attention_start_is_opt_in_and_decode_only() {
     use mini_layout::AttentionStart;
     use std::ffi::OsStr;
 
@@ -36,19 +36,33 @@ fn attention_window_is_opt_in_and_decode_only() {
     for (name, mode) in [
         ("eager", AttentionStart::Eager),
         ("window", AttentionStart::FusedWindow),
+        ("next", AttentionStart::FusedNext),
     ] {
         assert_eq!(AttentionStart::parse(Some(OsStr::new(name))).unwrap(), mode);
+        assert_eq!(mode.for_step(false, 1, 1), mode);
+        for (prefill, batch, length) in [
+            (true, 1, 1),
+            (true, 1, 9),
+            (true, 1, 128),
+            (false, 2, 1),
+            (false, 1, 2),
+            (false, 1, 0),
+        ] {
+            assert_eq!(mode.for_step(prefill, batch, length), AttentionStart::Eager);
+        }
     }
-    for invalid in ["", "auto", "1", "Window", "fused"] {
+    for invalid in [
+        "",
+        "auto",
+        "1",
+        "Window",
+        "Next",
+        "next ",
+        "window,next",
+        "fused",
+    ] {
         assert!(AttentionStart::parse(Some(OsStr::new(invalid))).is_err());
     }
-    assert!(!AttentionStart::Eager.fuses(false, 1, 1));
-    let window = AttentionStart::FusedWindow;
-    assert!(window.fuses(false, 1, 1));
-    assert!(!window.fuses(true, 1, 1));
-    assert!(!window.fuses(true, 1, 32));
-    assert!(!window.fuses(false, 1, 2));
-    assert!(!window.fuses(false, 2, 1));
 }
 
 #[test]

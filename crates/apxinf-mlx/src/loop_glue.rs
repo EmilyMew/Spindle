@@ -1042,6 +1042,61 @@ impl LoopGlueKernels {
         )
     }
 
+    // NEXT_STATE writes one set of three rows. Multiple tokens would race
+    // on the same output, so check both epilogues before dispatch.
+    fn check_decode_conv(
+        x: &Array,
+        w: &Array,
+        state: &[Array; 3],
+        skip: &Array,
+        skip_dtype: MlxDType,
+    ) -> Result<()> {
+        let c = x.shape().last().copied().unwrap_or(0);
+        // The kernel indexes the four weights per channel with signed int offsets.
+        if c == 0
+            || c > i32::MAX as usize / 4
+            || x.shape() != &[1, 1, c]
+            || x.dtype() != MlxDType::BF16
+            || w.shape() != &[c, 4]
+            || w.dtype() != MlxDType::BF16
+            || skip.shape() != x.shape()
+            || skip.dtype() != skip_dtype
+            || state
+                .iter()
+                .any(|s| s.shape() != x.shape() || s.dtype() != MlxDType::F32)
+        {
+            return Err(Error::Contract("unexpected decode convolution layout"));
+        }
+        Ok(())
+    }
+
+    /// Start the F32 residual after a single-token static four-tap convolution.
+    /// `x` and `h` are BF16 `[1, 1, C]`, `w` is BF16 `[C, 4]` and each input
+    /// history row is F32 `[1, 1, C]`. At a block boundary omit the addition of `h`.
+    /// The second output is the next F32 history `[s1, s2, x]` of shape `[1, 3, C]`.
+    pub fn conv_decode_residual_start(
+        &self,
+        x: &Array,
+        w: &Array,
+        state: &[Array; 3],
+        scale: f32,
+        h: &Array,
+        boundary: bool,
+    ) -> Result<(Array, Array)> {
+        Self::check_decode_conv(x, w, state, h, MlxDType::BF16)?;
+        self.conv_fused_impl(
+            x,
+            w,
+            state,
+            scale,
+            None,
+            0,
+            ConvFusedEpilogue::ResidualStart { h, boundary },
+            0,
+            ConvHistory::NextState,
+        )
+    }
+
     /// Single-token static four-tap convolution with residual addition.
     /// `x` and `w` are BF16 with shapes `[1, 1, C]` and `[C, 4]` respectively.
     /// Each history row and the residual are F32 tensors of shape `[1, 1, C]`.
@@ -1054,22 +1109,7 @@ impl LoopGlueKernels {
         scale: f32,
         res: &Array,
     ) -> Result<(Array, Array)> {
-        let c = x.shape().last().copied().unwrap_or(0);
-        // The kernel indexes the four weights per channel with signed int offsets.
-        if c == 0
-            || c > i32::MAX as usize / 4
-            || x.shape() != &[1, 1, c]
-            || x.dtype() != MlxDType::BF16
-            || w.shape() != &[c, 4]
-            || w.dtype() != MlxDType::BF16
-            || res.shape() != x.shape()
-            || res.dtype() != MlxDType::F32
-            || state
-                .iter()
-                .any(|s| s.shape() != x.shape() || s.dtype() != MlxDType::F32)
-        {
-            return Err(Error::Contract("unexpected decode convolution layout"));
-        }
+        Self::check_decode_conv(x, w, state, res, MlxDType::F32)?;
         self.conv_fused_impl(
             x,
             w,

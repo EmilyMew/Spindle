@@ -9,8 +9,9 @@
 //! For `mini-cached`, set `APXINF_INKLING2_MLP_TAIL=fused` before loading to
 //! fuse the post-MoE convolution and residual during single-token decode.
 //! The fused kernel writes the three FP32 history rows for the next token directly.
-//! Independently, `APXINF_INKLING2_ATTN_START=window` fuses the attention
-//! output convolution and residual start, retaining the four-row window.
+//! Set `APXINF_INKLING2_ATTN_START` to `window` or `next` to fuse the attention
+//! output convolution and residual start. `window` returns all four rows.
+//! `next` writes the three FP32 history rows directly.
 //! `APXINF_INKLING2_SLIDING_KV=split` fuses the static K and V convolutions
 //! separately on sliding layers during single-token decode.
 //! All three settings default to `eager` and support host and device token feedback.
@@ -354,6 +355,8 @@ pub struct MetalInkling2 {
     fused_tail_visits: std::cell::Cell<usize>,
     #[cfg(test)]
     attention_window_visits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    attention_next_visits: std::cell::Cell<usize>,
     #[cfg(test)]
     split_kv_visits: std::cell::Cell<usize>,
     config: Config,
@@ -1525,6 +1528,8 @@ impl MetalInkling2 {
             #[cfg(test)]
             attention_window_visits: std::cell::Cell::new(0),
             #[cfg(test)]
+            attention_next_visits: std::cell::Cell::new(0),
+            #[cfg(test)]
             split_kv_visits: std::cell::Cell::new(0),
             config,
             variant,
@@ -2478,22 +2483,49 @@ impl MetalInkling2 {
             layer.o_proj.apply(&gated)?
         };
 
-        // A short prompt, including a single token, still takes the prefill path.
-        let (residual, r_n, s2_next) = if self.mini_attn_start.fuses(prefill, b, length) {
-            let (res, window) = mini_attention_window(
-                &self.kernels.glue,
-                &a,
-                &layer.attn_conv,
-                &s2,
-                layer.conv_scale,
-                h,
-                layer.is_boundary,
-            )?;
-            #[cfg(test)]
-            self.attention_window_visits
-                .set(self.attention_window_visits.get() + 1);
+        // Both fused modes use the same residual and RMS. Only the window
+        // needs a tail copy in the shared history update below.
+        let fused_start = match self.mini_attn_start.for_step(prefill, b, length) {
+            AttentionStart::Eager => None,
+            AttentionStart::FusedWindow => {
+                let pair = mini_attention_window(
+                    &self.kernels.glue,
+                    &a,
+                    &layer.attn_conv,
+                    &s2,
+                    layer.conv_scale,
+                    h,
+                    layer.is_boundary,
+                )?;
+                #[cfg(test)]
+                self.attention_window_visits
+                    .set(self.attention_window_visits.get() + 1);
+                Some(pair)
+            }
+            AttentionStart::FusedNext => {
+                if keep != 3 {
+                    return Err(Error::Contract("unexpected Mini attention history length"));
+                }
+                let rows = mini_history_rows(&s2, hidden)?;
+                let (res, next) = self.kernels.glue.conv_decode_residual_start(
+                    &a,
+                    &layer.attn_conv,
+                    &rows,
+                    layer.conv_scale,
+                    h,
+                    layer.is_boundary,
+                )?;
+                debug_assert_eq!(next.shape(), &[1, keep, hidden]);
+                debug_assert_eq!(next.dtype(), MlxDType::F32);
+                #[cfg(test)]
+                self.attention_next_visits
+                    .set(self.attention_next_visits.get() + 1);
+                Some((res, next))
+            }
+        };
+        let (residual, r_n, s2_next) = if let Some((res, history)) = fused_start {
             let rn = res.fast_rms_norm_unweighted(1e-6)?;
-            (res, rn, window)
+            (res, rn, history)
         } else {
             let (a_c, window) = if pf && b == 1 && length >= keep {
                 self.kernels.glue.prefill_static_conv(

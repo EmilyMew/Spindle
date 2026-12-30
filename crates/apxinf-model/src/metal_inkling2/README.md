@@ -70,6 +70,28 @@ time (including route download and waits), not complete GPU execution.
 Tracing grows with request length and affects timing. Keep it off for benchmarks.
 Hits exclude first seed redemptions. Unused seeds can remain at request end.
 
+### Attention output convolution during decode
+
+Set `APXINF_INKLING2_ATTN_START` before loading `mini-cached`. The default
+is `eager`. Inspection and loading reject values outside this table.
+
+| Value | Residual start | History update |
+|---|---|---|
+| `eager` | Separate convolution and residual | Copy the last three rows of the window |
+| `window` (W) | Fused | Return four rows and copy the last three |
+| `next` (N) | Fused | Write the three retained rows directly |
+
+Both fused modes consume the same four taps. Given history `[s0, s1, s2]`
+and attention output projection `x`, the next FP32 history is `[s1, s2, x]`.
+Both preserve BF16 rounding, the FP32 residual and the block boundary
+rule. RMS normalization follows the residual in all three modes.
+
+Only single-token decode with batch size one uses these fusions. A
+one-token prompt or the last token after a prefix hit still uses prefill.
+The choice is independent of `APXINF_INKLING2_MLP_TAIL=fused` and
+[`APXINF_INKLING2_SLIDING_KV=split`](SLIDING_KV.md). To compare W and N
+with both enabled, change only `APXINF_INKLING2_ATTN_START` between loads.
+
 ### Build and check
 
 Run the portable policy and layout tests without an MLX SDK.
@@ -115,6 +137,21 @@ memory for the full resident reference. Both run eager with the same synthetic
 logit bytes and greedy IDs on all 50 frames. Diagnostic route downloads affect
 timing. Use separate example runs for TTFT, first decode interval, decode time
 and end-to-end time with identical inputs and output lengths.
+
+The following ignored device checks cover the attention modes. The first
+uses synthetic arrays and checks two full history rollovers against eager
+convolution. The second needs the original checkpoint and compares all
+three modes on the same saved prefixes with one and nine tokens left.
+See [sliding K/V checks](SLIDING_KV.md#checks) for the streaming combinations.
+
+```sh
+cargo test --locked --release -p apxinf-model --features mlx --lib \
+  mini_attention_window_matches_eager_and_next -- --ignored --test-threads=1
+APXINF_INKLING2_SEED=cold APXINF_INKLING2_POLICY=304 \
+APXINF_INKLING2_MLP_TAIL=fused APXINF_INKLING2_SLIDING_KV=split \
+  cargo test --locked --release -p apxinf-model --features mlx --lib \
+  mini_cached_archive_parity -- --ignored --test-threads=1
+```
 
 ### Timing cached decode
 

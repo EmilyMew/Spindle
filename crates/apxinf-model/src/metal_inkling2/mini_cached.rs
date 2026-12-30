@@ -1,5 +1,6 @@
 //! Original Mini Base. One eager text request, one slot bank per physical layer.
-//! File reads create fresh arrays. All updates are functional MLX operations.
+//! File reads create fresh arrays. Decode can use functional plane updates
+//! or independently owned, immutable expert rows.
 use super::{
     config::QuantSpec,
     mini_layout::{self, FillMode, Layout, MiniInfo, Options, Ranking, Seed, Span, SHARD},
@@ -45,19 +46,22 @@ pub(super) fn validate(c: &Config) -> Result<()> {
 
 pub fn inspect_mini_cached(dir: &Path) -> Result<MiniInfo> {
     super::mini_archive::settings_from_env()?;
-    FillMode::from_env()?;
+    let fill = FillMode::from_env()?;
     mini_layout::SlidingKv::from_env()?;
     mini_layout::AttentionStart::from_env()?;
     mini_layout::MlpTail::from_env()?;
     let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
     validate(&config)?;
-    Ok(Layout::scan(dir, Options::from_env()?)?.info)
+    let options = Options::from_env()?;
+    fill.validate_seed(options.seed)?;
+    Ok(Layout::scan(dir, options)?.info)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheStats {
     /// Logical fixed tensor bytes after sanitization, before model assembly.
     pub prepared_fixed_bytes: u64,
+    /// Logical slot capacity. In rows mode only filled slots own arrays.
     pub slot_bytes: u64,
     pub prefill_bytes: u64,
     pub decode_bytes: u64,
@@ -83,11 +87,16 @@ pub struct CacheVisit {
     pub elapsed: Duration,
 }
 
+enum BankStorage {
+    Planes(Vec<Array>),
+    Rows(Vec<Option<[Array; 4]>>),
+}
+
 struct Bank {
     trace: Option<Vec<CacheVisit>>,
     prompt: [usize; 128],
     map: ExpertSlots,
-    planes: Vec<Array>,
+    storage: BankStorage,
     owners: Vec<u32>,
     stats: CacheStats,
 }
@@ -121,7 +130,9 @@ pub(super) fn load(
 ) -> Result<(HashMap<String, Array>, Vec<LayerExperts>)> {
     validate(config)?;
     let fill = FillMode::from_env()?;
-    let layout = Layout::scan(dir, Options::from_env()?)?;
+    let options = Options::from_env()?;
+    fill.validate_seed(options.seed)?;
+    let layout = Layout::scan(dir, options)?;
     let path = dir.join(SHARD);
     let tiny = File::open(&path)?;
     let files = Rc::new(MetalFiles::open(stream, &[path])?);
@@ -159,7 +170,6 @@ pub(super) fn load(
         .map(|a| a.numel() * a.dtype().size_in_bytes())
         .sum();
     layout.info.plan.check_budget(prepared)?;
-    let options = layout.info.options;
     let tracing = match std::env::var("APXINF_INKLING2_TRACE") {
         Ok(v) if v == "1" => true,
         Ok(v) if v == "0" => false,
@@ -197,7 +207,9 @@ pub(super) fn load(
                 MlxDType::U8
             };
             row_bytes += ((t.data_offsets[1] - t.data_offsets[0]) / 128) as u64;
-            planes.push(Array::zeros(stream, &[cap, shape[1], shape[2]], dtype)?);
+            if fill != FillMode::Rows {
+                planes.push(Array::zeros(stream, &[cap, shape[1], shape[2]], dtype)?);
+            }
             rows.push(FileRows {
                 file: 0,
                 offset: layout.base + t.data_offsets[0],
@@ -205,12 +217,17 @@ pub(super) fn load(
                 dtype,
             });
         }
-        stream.eval(&planes)?;
+        let storage = if fill == FillMode::Rows {
+            BankStorage::Rows(vec![None; cap])
+        } else {
+            stream.eval(&planes)?;
+            BankStorage::Planes(planes)
+        };
         let state = RefCell::new(Bank {
             prompt: [0; 128],
             trace: tracing.then(Vec::new),
             map: empty_map(cap, &[])?,
-            planes,
+            storage,
             owners: vec![0; cap],
             stats: CacheStats::default(),
         });
@@ -247,6 +264,10 @@ impl CachedExperts {
             trace.clear();
         }
         bank.map = empty_map(self.cap, &[])?;
+        if let BankStorage::Rows(rows) = &mut bank.storage {
+            rows.fill(None);
+            bank.owners.fill(0);
+        }
         bank.stats = CacheStats::default();
         Ok(())
     }
@@ -341,11 +362,14 @@ impl CachedExperts {
                 let src: Vec<_> = order.iter().map(|&k| rank[k]).collect();
                 let src = Array::from_u32(stream, &[src.len()], &src)?;
                 let mut next = Vec::new();
-                for (plane, source) in bank.planes.iter().zip(&packed) {
+                let BankStorage::Planes(planes) = &bank.storage else {
+                    return Err(Error::Contract("Mini rows cannot accept prefill seeds"));
+                };
+                for (plane, source) in planes.iter().zip(&packed) {
                     next.push(put(plane, &source.take(&src, 0)?, 0)?);
                 }
                 stream.eval(&next)?;
-                bank.planes = next;
+                bank.storage = BankStorage::Planes(next);
                 for (j, &id) in order.iter().enumerate() {
                     bank.owners[j] = id as u32;
                 }
@@ -388,25 +412,45 @@ impl CachedExperts {
         let request: Vec<_> = ids.iter().map(|&k| k as usize).collect();
         let Bank {
             map,
-            planes,
+            storage,
             owners,
             stats,
             trace,
             ..
         } = &mut *bank;
         let (slots, visit) = map.ensure_report(&request, Phase::Decode, |fills| {
-            // One fill at most (top-8). Publish only after all four planes
-            // evaluate. MLX retains earlier immutable versions until last use.
+            // One batch at most (top-8). Publish only after all four fields
+            // are ready. The loader commits the mapping after this callback.
             let mut sorted = fills.to_vec();
             sorted.sort_by_key(|f| f.slot);
             let rows: Vec<_> = sorted.iter().map(|f| f.expert as u32).collect();
-            let install = || -> Result<Vec<Array>> {
-                let data = self.files.read_rows(&self.fields, &rows)?;
-                let next = fill_planes(planes, &data, &sorted, self.fill)?;
-                stream.eval(&next)?;
-                Ok(next)
+            let mut install = || -> Result<()> {
+                match &mut *storage {
+                    BankStorage::Planes(planes) => {
+                        let data = self.files.read_rows(&self.fields, &rows)?;
+                        let next = fill_planes(planes, &data, &sorted, self.fill)?;
+                        stream.eval(&next)?;
+                        *planes = next;
+                    }
+                    BankStorage::Rows(table) => {
+                        let dst: Vec<_> = sorted.iter().map(|f| f.slot).collect();
+                        let spans = row_spans(&self.fields, &rows)?;
+                        // One synchronous batch, one independent array per field
+                        // per missing expert. Never retain a slice of a batch.
+                        let data = self.files.read_rows(&spans, &[0])?;
+                        if data.len() != spans.len()
+                            || data.iter().zip(&spans).any(|(a, s)| {
+                                a.shape() != s.shape.as_slice() || a.dtype() != s.dtype
+                            })
+                        {
+                            return Err(Error::Contract("Mini immutable row layout"));
+                        }
+                        mini_layout::publish_rows(table, &dst, &data)?;
+                    }
+                }
+                Ok(())
             };
-            *planes = install().map_err(|e| std::io::Error::other(e.to_string()))?;
+            install().map_err(|e| std::io::Error::other(e.to_string()))?;
             for f in fills {
                 owners[f.slot] = f.expert as u32;
             }
@@ -418,12 +462,22 @@ impl CachedExperts {
             return Err(Error::Contract("Mini slot owner mismatch"));
         }
         stats.decode_slots += slots.len() as u64;
-        let local: Vec<_> = slots.into_iter().map(|s| s as u32).collect();
         stats.hits += visit.hits as u64;
         stats.redeemed_bytes += visit.redeemed as u64 * self.row_bytes;
         stats.discarded_seed_bytes += visit.discarded_seeds as u64 * self.row_bytes;
         stats.evictions += visit.evictions as u64;
-        let result = self.project(stream, planes, owners, &local, indices.shape())?;
+        let result = match &*storage {
+            BankStorage::Planes(planes) => {
+                let local: Vec<_> = slots.iter().map(|&s| s as u32).collect();
+                self.project(stream, planes, owners, &local, indices.shape())?
+            }
+            BankStorage::Rows(table) => {
+                let packed = pack_active(table, &slots)?;
+                // Weights and global scales both follow the unpermuted route.
+                let local = [0, 1, 2, 3, 4, 5, 6, 7];
+                self.project(stream, &packed, &ids, &local, indices.shape())?
+            }
+        };
         if let (Some(trace), Some(start)) = (trace, start) {
             trace.push(CacheVisit {
                 layer: self.layer,
@@ -437,6 +491,53 @@ impl CachedExperts {
         }
         Ok(result)
     }
+}
+
+// Preserve the original MetalFiles read contract while allocating each
+// expert separately. read_rows sorts the same source offsets for submission.
+fn row_spans(fields: &[FileRows], ids: &[u32]) -> Result<Vec<FileRows>> {
+    if fields.len() != 4 || !(1..=8).contains(&ids.len()) {
+        return Err(Error::Contract("Mini row field count"));
+    }
+    let mut spans = Vec::with_capacity(4 * ids.len());
+    for &id in ids {
+        for f in fields {
+            let offset = mini_layout::expert_row_offset(
+                f.offset,
+                &f.shape,
+                f.dtype.size_in_bytes(),
+                id,
+            )?;
+            spans.push(FileRows {
+                file: f.file,
+                offset,
+                shape: vec![1, f.shape[1], f.shape[2]],
+                dtype: f.dtype,
+            });
+        }
+    }
+    Ok(spans)
+}
+
+fn pack_active(table: &[Option<[Array; 4]>], slots: &[usize]) -> Result<Vec<Array>> {
+    if slots.len() != 8 {
+        return Err(Error::Contract("Mini row pack needs eight experts"));
+    }
+    let active = slots
+        .iter()
+        .map(|&i| {
+            table
+                .get(i)
+                .and_then(Option::as_ref)
+                .ok_or(Error::Contract("missing Mini expert row"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    (0..4)
+        .map(|j| {
+            let fields: Vec<_> = active.iter().map(|row| &row[j]).collect();
+            Array::concat(&fields, 0)
+        })
+        .collect()
 }
 
 // Keep a single contiguous replacement on the original slice path. For

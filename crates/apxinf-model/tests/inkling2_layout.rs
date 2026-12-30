@@ -241,3 +241,108 @@ fn ranking_is_explicit() {
     assert_eq!(Ranking::parse("gh").unwrap(), Ranking::Gh);
     assert!(Ranking::parse("oracle").is_err());
 }
+
+#[test]
+fn max_resident_matches_open_and_scales_in_physical_order() {
+    use mini_layout::CapacityPlan;
+    let parse = CapacityPlan::from_max_resident;
+    let grouped = Options::parse("48,16,16", "cold").unwrap();
+    let open = CapacityPlan::parse(grouped, Some("open"), Some("8589934592")).unwrap();
+    assert_eq!(parse("6g").unwrap(), open);
+    let eight = parse("8GiB").unwrap();
+    for spec in ["8G", "8192m", "8388608k", "8589934592", "8589934592B"] {
+        assert_eq!(parse(spec).unwrap(), eight);
+    }
+    assert_eq!(eight.budget_bytes, Some(8 << 30));
+    assert_eq!(
+        std::array::from_fn::<usize, 24, _>(|i| eight.capacity(i)),
+        [
+            33, 33, 34, 34, 30, 36, 47, 43, 40, 40, 42, 47, 47, 39, 42, 46, 51, 53, 34, 32,
+            30, 37, 33, 33,
+        ]
+    );
+    assert_eq!(eight.slot_bytes(), 4_688_741_376);
+    assert_eq!(eight.check_budget(0).unwrap(), 8_586_635_264);
+    assert!(eight.check_budget(3_897_893_888 + 3_299_329).is_err());
+}
+
+#[test]
+fn max_resident_bounds_and_exact_slot_transitions() {
+    use mini_layout::CapacityPlan;
+    let parse = CapacityPlan::from_max_resident;
+    for bad in ["", "0", "g", "+8g", "8GB", "8.0g", "8g ", "-1", "4877296639"] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse(&format!("{}g", usize::MAX)).is_err());
+    let base = parse("4877296640").unwrap();
+    assert!((0..24).all(|i| base.capacity(i) == 8));
+    let mut last = base;
+    for (limit, count, charge) in [
+        ("6g", 518, 6_441_952_256),
+        ("8g", 936, 8_586_635_264),
+        ("10g", 1_353, 10_734_304_256),
+        ("12g", 1_772, 12_883_466_240),
+        ("14g", 2_189, 15_031_135_232),
+        ("20g", 3_072, 19_568_337_920),
+    ] {
+        let plan = parse(limit).unwrap();
+        assert!((0..24).all(|i| (last.capacity(i)..=128).contains(&plan.capacity(i))));
+        assert_eq!((0..24).map(|i| plan.capacity(i)).sum::<usize>(), count);
+        assert_eq!(plan.check_budget(0).unwrap(), charge);
+        assert_eq!(parse(&charge.to_string()).unwrap().check_budget(0).unwrap(), charge);
+        let below = parse(&(charge - 1).to_string()).unwrap();
+        assert_eq!((0..24).map(|i| below.capacity(i)).sum::<usize>(), count - 1);
+        last = plan;
+    }
+}
+
+#[test]
+fn immutable_expert_offsets_and_cold_only() {
+    use mini_layout::{expert_row_offset as offset, FillMode};
+    let mode = FillMode::parse("rows").unwrap();
+    assert_eq!(mode, FillMode::Rows);
+    assert!(mode.validate_seed(Seed::Cold).is_ok());
+    for seed in [Seed::Freq8, Seed::FreqCap] {
+        assert!(mode.validate_seed(seed).is_err());
+        assert!(FillMode::Slice.validate_seed(seed).is_ok());
+    }
+    for (word, width) in [(4, 288), (4, 576), (1, 144), (1, 36)] {
+        for id in 0..128 {
+            assert_eq!(
+                offset(13, &[128, 2304, width], word, id).unwrap(),
+                13 + id as usize * 2304 * width * word
+            );
+        }
+    }
+    assert!(offset(0, &[128, 1, 1], 1, 128).is_err());
+    assert!(offset(0, &[128, 1], 1, 0).is_err());
+    assert!(offset(usize::MAX, &[128, 1, 1], 1, 0).is_err());
+    assert!(offset(0, &[128, usize::MAX, 2], 4, 1).is_err());
+}
+
+#[test]
+fn immutable_expert_batch_rollback_and_reader_lifetime() {
+    use mini_layout::publish_rows;
+    use std::rc::Rc;
+    let mut rows = vec![None; 12];
+    let old: Vec<_> = (0..12).map(Rc::new).collect();
+    publish_rows(&mut rows, &[0, 4, 11], &old).unwrap();
+    let reader = rows.clone();
+    let new: Vec<_> = (12..24).map(Rc::new).collect();
+    for bad in [&[0, 1, 12][..], &[1, 1, 11], &[4, 0, 1], &[]] {
+        assert!(publish_rows(&mut rows, bad, &new).is_err());
+        assert_eq!(rows, reader);
+    }
+    for n in 0..12 {
+        assert!(publish_rows(&mut rows, &[0, 4, 11], &new[..n]).is_err());
+        assert_eq!(rows, reader);
+    }
+    publish_rows(&mut rows, &[0, 3, 11], &new).unwrap();
+    for j in 0..4 {
+        assert!(Rc::ptr_eq(&reader[0].as_ref().unwrap()[j], &old[j]));
+        assert!(Rc::ptr_eq(&rows[4].as_ref().unwrap()[j], &old[4 + j]));
+        assert!(Rc::ptr_eq(&rows[11].as_ref().unwrap()[j], &new[8 + j]));
+    }
+    rows.fill(None);
+    assert!(rows.iter().all(Option::is_none));
+}

@@ -39,6 +39,27 @@ capacity are independent of the resident prefix cache and expert banks.
   after sanitization. The named layout caps this at 6 GiB even if unset.
   Header inspection uses the reserve. Loading checks again before allocating
   planes. This logical charge is neither checkpoint size nor process memory.
+* For a single load-time limit, set `APXINF_INKLING2_MAX_RESIDENT=8g`.
+  Leave `APXINF_INKLING2_SLOTS`, `APXINF_INKLING2_LAYER_SLOTS` and
+  `APXINF_INKLING2_BUDGET_BYTES` unset. Conflicting settings fail at inspection
+  and load. With no new limit, existing grouped, explicit and open plans
+  retain their behavior. The seed, ranking and kernel choices are independent.
+  Supply positive integer bytes or a binary K/M/G or KiB/MiB/GiB suffix,
+  case insensitive. For example, 8192m and 8g give the same plan.
+  Ambiguous decimal units (GB), fractions and overflow are rejected.
+  Use `--inspect` on the cached example to see the plan before loading.
+
+  The limit covers fixed logical weights and expert planes. It does not cap
+  KV, temporary buffers, MLX allocations, file cache or process RSS. The
+  minimum is 4,877,296,640 bytes (eight slots per layer). Grow each layer
+  from eight toward the open profile, then from open toward 128. Within
+  each stage sort the j-th added slot by j / slots to add in its layer,
+  breaking ties by increasing layer index. Charge 4,478,976 bytes per slot
+  in layers 0–19 and 8,211,456 in layers 20–23. Stop at the first slot
+  that does not fit. At 6g this reproduces open, at 8g it provides 936
+  slots (8,586,635,264 total logical bytes). Larger limits saturate at
+  3,072 slots. Loading rechecks the charge against prepared fixed weights
+  before creating the banks. Capacity stays fixed until the next load.
 * Prefill reads distinct rows per visit into compact arrays. The route sort
   and inverse stay paired. A separate GatherQMM hint guards the middle-layer
   dispatch threshold when compaction changes the rows per expert.
@@ -57,6 +78,15 @@ capacity are independent of the resident prefix cache and expert banks.
   per plane. The experimental `splice` mode concatenates resident and incoming
   slices once per plane when the destinations are fragmented. It keeps the
   original path for a single run. Slot selection and file reads are unchanged.
+  Experimental `APXINF_INKLING2_FILL=rows` requires `SEED=cold`. Each
+  occupied slot owns four independent immutable arrays. One synchronous
+  read batches all missing fields. Validate the complete batch before
+  publishing any replacement. Empty slots allocate no weight arrays.
+  Decode concatenates exactly eight active rows per field in route order,
+  including on all-hit visits. Global scales follow the same order.
+  This trades per-visit packing and more allocations for removing updates
+  of capacity-sized planes. No in-place writes or precision changes.
+  `slot_bytes` reports the logical capacity even when slots are empty.
   Temporary copies, compact prefill buffers, prepared
   tensors, KV, activations and allocator caches can raise the actual peak.
   Seed bytes measure logical copies from prefill, separate from requested file

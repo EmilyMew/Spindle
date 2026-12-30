@@ -103,14 +103,23 @@ impl MlpTail {
 pub(super) enum FillMode {
     Slice,
     Splice,
+    Rows,
 }
 
 impl FillMode {
+    pub(super) fn validate_seed(self, seed: Seed) -> Result<()> {
+        if self == Self::Rows && seed != Seed::Cold {
+            return Err(Error::Contract("Mini row storage requires cold seeding"));
+        }
+        Ok(())
+    }
+
     pub(super) fn parse(name: &str) -> Result<Self> {
         match name {
             "slice" => Ok(Self::Slice),
             "splice" => Ok(Self::Splice),
-            _ => Err(Error::Contract("expected Mini fill slice or splice")),
+            "rows" => Ok(Self::Rows),
+            _ => Err(Error::Contract("expected Mini fill slice, splice or rows")),
         }
     }
 
@@ -118,6 +127,51 @@ impl FillMode {
         let name = std::env::var_os("APXINF_INKLING2_FILL").unwrap_or_else(|| "slice".into());
         Self::parse(name.to_str().ok_or(Error::Contract("invalid Mini fill"))?)
     }
+}
+
+/// Byte offset of one native expert in a Mini file plane. Carrier words have
+/// already been reinterpreted by the loader. Do not apply a second conversion.
+pub(super) fn expert_row_offset(
+    offset: usize,
+    shape: &[usize],
+    item_bytes: usize,
+    id: u32,
+) -> Result<usize> {
+    if shape.len() != 3 || shape[0] != 128 || id >= 128 || shape.contains(&0)
+        || !matches!(item_bytes, 1 | 4)
+    {
+        return Err(Error::Contract("invalid Mini expert row"));
+    }
+    let stride = shape[1]
+        .checked_mul(shape[2])
+        .and_then(|v| v.checked_mul(item_bytes))
+        .ok_or(Error::Contract("Mini row stride overflow"))?;
+    let begin = stride
+        .checked_mul(id as usize)
+        .and_then(|v| offset.checked_add(v))
+        .ok_or(Error::Contract("Mini row offset overflow"))?;
+    begin.checked_add(stride).ok_or(Error::Contract("Mini row end overflow"))?;
+    Ok(begin)
+}
+
+/// A slot owns four handles. Validate the entire batch before publishing any
+/// handle. Dropping an old handle cannot mutate an outstanding reader.
+pub(super) fn publish_rows<T: Clone>(
+    bank: &mut [Option<[T; 4]>],
+    slots: &[usize],
+    data: &[T],
+) -> Result<()> {
+    if !(1..=8).contains(&slots.len())
+        || 4 * slots.len() != data.len()
+        || slots.iter().any(|&s| s >= bank.len())
+        || slots.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err(Error::Contract("invalid Mini row transaction"));
+    }
+    for (&slot, row) in slots.iter().zip(data.chunks_exact(4)) {
+        bank[slot] = Some(std::array::from_fn(|plane| row[plane].clone()));
+    }
+    Ok(())
 }
 
 /// Leading-axis views in destination order. Packed offsets count incoming
@@ -247,7 +301,66 @@ pub struct CapacityPlan {
     pub budget_bytes: Option<usize>,
 }
 
+fn row_bytes(i: usize) -> usize {
+    if i < 20 { 4_478_976 } else { 8_211_456 }
+}
+
+fn resident_bytes(value: &str) -> Result<usize> {
+    let invalid = || Error::Contract("expected a positive Mini size in bytes or with K/M/G suffix");
+    let split = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+    let (digits, suffix) = value.split_at(split);
+    let factor = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1 << 10,
+        "m" | "mib" => 1 << 20,
+        "g" | "gib" => 1 << 30,
+        _ => return Err(invalid()),
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor))
+        .filter(|&n| n > 0)
+        .ok_or_else(invalid)
+}
+
 impl CapacityPlan {
+    /// Fixed at load. Take the longest affordable prefix of a route-independent
+    /// sequence. This bounds logical weights, not the MLX allocator or RSS.
+    pub fn from_max_resident(value: &str) -> Result<Self> {
+        let limit = resident_bytes(value)?;
+        let mut plan = Self {
+            layers: [8; 24],
+            budget_bytes: Some(limit),
+        };
+        let mut used = plan.check_budget(0)?;
+        // Grow from one top-8 per layer through the historical open profile,
+        // then toward 128 per layer. A prefix never skips an expensive slot.
+        for target in [OPEN, [128; 24]] {
+            let start = plan.layers;
+            let mut steps = Vec::new();
+            for i in 0..24 {
+                let room = target[i] - start[i];
+                for j in 1..=room {
+                    steps.push((j, room, i));
+                }
+            }
+            // Compare j / room exactly, then break ties by physical layer.
+            steps.sort_unstable_by(|&(a, b, i), &(c, d, j)| {
+                (a * d).cmp(&(c * b)).then(i.cmp(&j))
+            });
+            for (_, _, i) in steps {
+                let price = row_bytes(i);
+                if price > limit - used {
+                    return Ok(plan);
+                }
+                plan.layers[i] += 1;
+                used += price;
+            }
+        }
+        Ok(plan)
+    }
+
     /// A per-layer override replaces the three legacy groups. The named open
     /// profile always enforces its ceiling, even with a larger caller budget.
     pub fn parse(grouped: Options, layers: Option<&str>, budget: Option<&str>) -> Result<Self> {
@@ -291,6 +404,21 @@ impl CapacityPlan {
                 })
                 .transpose()
         };
+        if let Some(value) = env("APXINF_INKLING2_MAX_RESIDENT")? {
+            if [
+                "APXINF_INKLING2_SLOTS",
+                "APXINF_INKLING2_LAYER_SLOTS",
+                "APXINF_INKLING2_BUDGET_BYTES",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+            {
+                return Err(Error::Contract(
+                    "Mini MAX_RESIDENT conflicts with SLOTS, LAYER_SLOTS or BUDGET_BYTES",
+                ));
+            }
+            return Self::from_max_resident(&value);
+        }
         Self::parse(
             options,
             env("APXINF_INKLING2_LAYER_SLOTS")?.as_deref(),
@@ -306,7 +434,7 @@ impl CapacityPlan {
         self.layers
             .iter()
             .enumerate()
-            .map(|(i, c)| c * if i < 20 { 4_478_976 } else { 8_211_456 })
+            .map(|(i, c)| *c * row_bytes(i))
             .sum()
     }
 
